@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.0
 
 Tool surface for agents. `initialize` plus `tools/list` shrank from 87,949 to
 50,971 bytes (about 22.0k to 12.7k tokens):
