@@ -2,14 +2,12 @@
 name = "openrouter-mcp"
 version = "0.15.0"
 edition = "2024"
-# Rust 1.88 supports the let-chains used here and the dependency MSRV.
-# CI checks all targets at this floor, including before release packaging.
+# CI checks all targets at this floor.
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "MCP stdio server for OpenRouter: model discovery, image/video/speech/music generation, transcription, image description, embeddings, rerank, and structured decisions"
 authors = ["Nick Bubelich <n+github@bubelich.com>"]
 repository = "https://github.com/thesimj/rust-openrouter-mcp"
-homepage = "https://github.com/thesimj/rust-openrouter-mcp"
 readme = "README.md"
 keywords = ["mcp", "openrouter", "image-generation", "video-generation", "embeddings"]
 categories = ["api-bindings", "multimedia::images", "multimedia::audio", "multimedia::video"]
@@ -33,27 +31,15 @@ tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "signal"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-# rustls avoids a system OpenSSL dependency in the static musl build.
-# Its default aws-lc crypto provider still requires a C toolchain.
-# In reqwest 0.13, `rustls` uses the
-# platform verifier and system trust configuration, matching the old native-tls
-# behavior - so a user behind a corporate TLS-inspecting proxy whose custom root
-# CA lives in the OS store still connects. `charset` + `http2` are default
-# reqwest features re-added after `default-features = false`.
-# `gzip` makes reqwest send `Accept-Encoding: gzip` and decompress transparently.
-# OpenRouter honors it and serves nothing else (br/zstd/deflate all come back
-# uncompressed), and the payloads are highly compressible JSON: `/models` measured
-# 672,715 -> 71,498 bytes on the wire, an 89% saving on the tool we call most.
-# Costs one new crate, `async-compression`; flate2/miniz_oxide are already in the
-# tree via `png`, so the size delta is just the async wrapper.
+# rustls: no system OpenSSL in the static musl build, and it trusts the OS
+# certificate store (corporate TLS proxies work). aws-lc still needs a C toolchain.
+# gzip: the only encoding OpenRouter serves; /models shrinks about 89%.
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream", "charset", "http2", "rustls", "gzip"] }
 anyhow = "1"
 dotenvy = "0.15"
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-# Rasterizes SVG inputs to PNG before sending (re-exports usvg + tiny-skia).
-# Pure Rust, no system libraries. As of 0.49 its own MSRV is 1.85, below ours;
-# rmcp, image, darling, and the icu_* family are what actually set the 1.88 floor.
+# Rasterizes SVG inputs to PNG before sending.
 resvg = { version = "0.49", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 
@@ -64,9 +50,6 @@ rustix = { version = "1", features = ["fs"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
-# Test-only HTTP mock server for exercising the OpenRouter client and MCP tool
-# without hitting the live API. Not shipped to users (dev-dependencies are
-# excluded from `cargo install` and the published crate).
 wiremock = "0.6"
 
 [profile.release]

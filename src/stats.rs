@@ -1,9 +1,3 @@
-//! In-memory usage statistics for the server process.
-//!
-//! Updated whenever a generation job finishes, and exposed via `get_usage_stats`
-//! (read-only) / `reset_usage_stats` (destructive). Per process, not persisted -
-//! a stdio MCP server is normally one process per client session.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -58,26 +52,18 @@ impl Default for Inner {
 }
 
 impl Inner {
-    /// Account the receipt carried by a failed request, if the provider had
-    /// already answered (and so billed) before the local failure. A receipt
-    /// without usage counts as an unknown cost, not as free.
     fn record_failed_receipt(&mut self, model: &str, error: &anyhow::Error) {
         if let Some(receipt) = crate::billing::Receipt::from_error(error) {
             self.account_cost(model, receipt.cost);
         }
     }
 
-    /// Add one request's reported (or unreported) cost to both the global and
-    /// the per-model counters. Returns the per-model entry for further updates.
     fn account_cost(&mut self, model: &str, cost: Option<f64>) -> &mut ModelStats {
         let mut totals = crate::billing::Totals::default();
         totals.add_cost(cost);
         self.account_totals(model, &totals)
     }
 
-    /// Add summed costs to both the global and the per-model counters: known
-    /// costs accumulate in `actual_cost_usd`, unknown ones in
-    /// `unknown_cost_count`. Returns the per-model entry for further updates.
     fn account_totals(&mut self, model: &str, totals: &crate::billing::Totals) -> &mut ModelStats {
         self.actual_cost_usd += totals.cost;
         self.unknown_cost_count += totals.unknown;
@@ -87,8 +73,6 @@ impl Inner {
         m
     }
 
-    /// The counters every failed request moves, plus whatever receipt `error`
-    /// carries: a failed call that the provider answered is still billed.
     fn record_failure(&mut self, model: &str, error: &anyhow::Error) {
         self.requests_total += 1;
         self.requests_failed += 1;
@@ -97,13 +81,10 @@ impl Inner {
     }
 }
 
-/// Six decimals: enough to show a single decisions, embeddings or rerank call
-/// (about $0.00002) while hiding f64 summation noise (`0.2 + 0.04`).
 fn round6(x: f64) -> f64 {
     (x * 1_000_000.0).round() / 1_000_000.0
 }
 
-/// Process-local usage counters, cheaply cloneable (shared `Arc`).
 #[derive(Clone)]
 pub struct UsageStats {
     inner: Arc<Mutex<Inner>>,
@@ -122,14 +103,10 @@ impl UsageStats {
         }
     }
 
-    /// Every update is a few additions under the lock and none can leave
-    /// `Inner` half-written, so a poisoned lock still holds valid counters.
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Record one finished image job: `variants` image requests, of which
-    /// `images` succeeded, with the summed `billing` of the answered requests.
     pub fn record_image_job(
         &self,
         model: &str,
@@ -147,10 +124,6 @@ impl UsageStats {
         m.images_generated += images;
     }
 
-    /// Record one successful text-family request (chat, describe_image,
-    /// transcribe_audio, embed_text, rerank_documents, make_decisions). `cost`
-    /// is the reported USD `usage.cost`, if any. Failures go through
-    /// [`record_text_failure`](Self::record_text_failure).
     pub fn record_text(&self, model: &str, cost: Option<f64>) {
         let mut s = self.lock();
         s.requests_total += 1;
@@ -158,8 +131,6 @@ impl UsageStats {
         s.account_cost(model, cost).requests += 1;
     }
 
-    /// Record one video request and its saved clip count. An accepted job keeps
-    /// its receipt even if delivery fails. Rejected submissions have no receipt.
     pub fn record_video(&self, model: &str, clips: u64, receipt: Option<&crate::billing::Receipt>) {
         let mut s = self.lock();
         s.requests_total += 1;
@@ -176,11 +147,6 @@ impl UsageStats {
         m.videos_generated += clips;
     }
 
-    /// Record one successful audio generation: text-to-speech
-    /// (`generate_audio`) or music (`generate_music`). Speech passes `cost:
-    /// None` (the speech endpoint returns no inline usage.cost), which lands in
-    /// `unknown_cost_count`; music passes the stream's `usage.cost`. Failures
-    /// go through [`record_audio_failure`](Self::record_audio_failure).
     pub fn record_audio(&self, model: &str, cost: Option<f64>) {
         let mut s = self.lock();
         s.requests_total += 1;
@@ -191,9 +157,6 @@ impl UsageStats {
         m.audio_files += 1;
     }
 
-    /// Record one metadata lookup (e.g. `get_generation`): it counts as a
-    /// request (and a failure when `success` is false) but never as a
-    /// generation or a cost - the record it fetches is some other call's bill.
     pub fn record_lookup(&self, success: bool) {
         let mut s = self.lock();
         s.requests_total += 1;
@@ -202,24 +165,16 @@ impl UsageStats {
         }
     }
 
-    /// Record one failed text-family request (chat, describe_image,
-    /// transcribe_audio, embed_text, rerank_documents, make_decisions): the
-    /// failure counters plus whatever receipt `error` carries. The two always
-    /// go together - a failed call that the provider answered is still billed.
     pub fn record_text_failure(&self, model: &str, error: &anyhow::Error) {
         self.lock().record_failure(model, error);
     }
 
-    /// Record one failed audio generation (`generate_audio`, `generate_music`):
-    /// the failure counters plus whatever receipt `error` carries - the same
-    /// pairing as [`record_text_failure`](Self::record_text_failure).
     pub fn record_audio_failure(&self, model: &str, error: &anyhow::Error) {
         let mut s = self.lock();
         s.audio_generations += 1;
         s.record_failure(model, error);
     }
 
-    /// A JSON snapshot of the current counters.
     pub fn snapshot(&self) -> Value {
         let s = self.lock();
         let uptime = (Utc::now() - s.started_at).num_seconds().max(0);
@@ -259,7 +214,6 @@ impl UsageStats {
         })
     }
 
-    /// Reset all counters (and the start time).
     pub fn reset(&self) {
         *self.lock() = Inner::default();
     }
@@ -268,94 +222,69 @@ impl UsageStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::billing::Receipt;
 
     #[test]
-    fn record_and_snapshot_aggregates_by_model() {
+    fn snapshot_aggregates_by_model_rounds_costs_and_reset_clears_it() {
         let stats = UsageStats::new();
-        // A 4-variant job: 3 succeeded (one without cost), 1 failed.
         let totals = |cost, unknown| crate::billing::Totals { cost, unknown };
         stats.record_image_job("model-a", 4, 3, &totals(0.20, 1));
         stats.record_image_job("model-b", 1, 1, &totals(0.04, 0));
+        stats.record_text("jev", Some(0.000022428));
+        stats.record_lookup(true);
+        stats.record_lookup(false);
 
         let s = stats.snapshot();
         assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(s["requests_total"], 5);
-        assert_eq!(s["requests_failed"], 1);
+        assert_eq!(s["requests_total"], 8);
+        assert_eq!(s["requests_failed"], 2);
         assert_eq!(s["images_generated"], 4);
+        assert_eq!(s["text_generations"], 1);
         assert_eq!(s["unknown_cost_count"], 1);
-        assert_eq!(s["actual_cost_usd"], 0.24);
+        assert_eq!(s["actual_cost_usd"], 0.240022);
         assert_eq!(s["by_model"]["model-a"]["images_generated"], 3);
         assert_eq!(s["by_model"]["model-b"]["actual_cost_usd"], 0.04);
-    }
-
-    /// A lookup (`get_generation`) is a request, never a generation or a
-    /// cost: the record it fetches describes some other call's charge.
-    #[test]
-    fn record_lookup_counts_requests_only() {
-        let stats = UsageStats::new();
-        stats.record_lookup(true);
-        stats.record_lookup(false);
-        let s = stats.snapshot();
-        assert_eq!(s["requests_total"], 2);
-        assert_eq!(s["requests_failed"], 1);
-        assert_eq!(s["text_generations"], 0);
-        assert_eq!(s["actual_cost_usd"], 0.0);
-        assert_eq!(s["unknown_cost_count"], 0);
-        assert!(s["by_model"].as_object().unwrap().is_empty());
-    }
-
-    #[test]
-    fn record_text_tracks_describe_calls() {
-        let stats = UsageStats::new();
-        stats.record_text("vision-a", Some(0.002));
-        stats.record_text("vision-a", None); // success, cost unknown
-        stats.record_text_failure("vision-b", &anyhow::anyhow!("boom"));
-
-        let s = stats.snapshot();
-        assert_eq!(s["requests_total"], 3);
-        assert_eq!(s["requests_failed"], 1);
-        assert_eq!(s["text_generations"], 2);
-        assert_eq!(s["unknown_cost_count"], 1);
-        assert_eq!(s["actual_cost_usd"], 0.002);
-        assert_eq!(s["by_model"]["vision-a"]["requests"], 2);
-    }
-
-    /// Sub-cent charges (decisions, embeddings, rerank bill ~$0.00002 a call)
-    /// must show in the snapshot, not round to 0.0; float-sum noise must not.
-    #[test]
-    fn snapshot_shows_sub_cent_costs_without_float_noise() {
-        let stats = UsageStats::new();
-        stats.record_text("jev", Some(0.000022428));
-        let s = stats.snapshot();
-        assert_eq!(s["actual_cost_usd"], 0.000022);
         assert_eq!(s["by_model"]["jev"]["actual_cost_usd"], 0.000022);
+        let models: Vec<&String> = s["by_model"].as_object().unwrap().keys().collect();
+        assert_eq!(models, ["jev", "model-a", "model-b"]);
 
         stats.record_text("chat", Some(0.2));
         stats.record_text("chat", Some(0.04));
-        let s = stats.snapshot();
-        // 0.2 + 0.04 is 0.24000000000000002 in f64; the snapshot says 0.24.
-        assert_eq!(s["by_model"]["chat"]["actual_cost_usd"], 0.24);
-    }
+        assert_eq!(
+            stats.snapshot()["by_model"]["chat"]["actual_cost_usd"],
+            0.24
+        );
 
-    #[test]
-    fn reset_clears_counters() {
-        let stats = UsageStats::new();
-        let billing = crate::billing::Totals {
-            cost: 0.1,
-            unknown: 0,
-        };
-        stats.record_image_job("m", 2, 2, &billing);
         stats.reset();
         let s = stats.snapshot();
         assert_eq!(s["requests_total"], 0);
         assert_eq!(s["actual_cost_usd"], 0.0);
+        assert!(s["by_model"].as_object().unwrap().is_empty());
     }
-}
 
-#[cfg(test)]
-mod audit_regression {
-    use super::*;
-    use crate::billing::Receipt;
+    #[test]
+    fn text_calls_count_successes_and_keep_failure_receipts_without_double_counting() {
+        let stats = UsageStats::new();
+        stats.record_text("vision-a", Some(0.002));
+        stats.record_text("vision-a", None);
+        let billed = anyhow::anyhow!("empty answer").context(Receipt {
+            cost: Some(0.02),
+            generation_id: None,
+        });
+        stats.record_text_failure("chat", &billed);
+        stats.record_text_failure("chat", &anyhow::anyhow!("connection reset"));
+
+        let s = stats.snapshot();
+        assert_eq!(s["requests_total"], 4);
+        assert_eq!(s["requests_failed"], 2);
+        assert_eq!(s["text_generations"], 2);
+        assert_eq!(s["unknown_cost_count"], 1);
+        assert_eq!(s["actual_cost_usd"], 0.022);
+        assert_eq!(s["by_model"]["vision-a"]["requests"], 2);
+        assert_eq!(s["by_model"]["chat"]["requests"], 2);
+        assert_eq!(s["by_model"]["chat"]["actual_cost_usd"], 0.02);
+    }
+
     #[test]
     fn video_billing_is_per_request_and_survives_failed_delivery() {
         let stats = UsageStats::new();
@@ -384,33 +313,7 @@ mod audit_regression {
         assert_eq!(output["unknown_cost_count"], 1);
         assert_eq!(output["by_model"]["video"]["actual_cost_usd"], 1.3);
     }
-    #[test]
-    fn failed_text_extraction_keeps_receipt_without_double_counting_requests() {
-        let stats = UsageStats::new();
-        let error = anyhow::anyhow!("empty answer").context(Receipt {
-            cost: Some(0.02),
-            generation_id: None,
-        });
-        stats.record_text_failure("chat", &error);
-        let output = stats.snapshot();
-        assert_eq!(output["requests_total"], 1);
-        assert_eq!(output["requests_failed"], 1);
-        assert_eq!(output["text_generations"], 0);
-        assert_eq!(output["actual_cost_usd"], 0.02);
-        assert_eq!(output["by_model"]["chat"]["requests"], 1);
 
-        // Without a receipt nothing is billed and nothing is unknown: the
-        // provider never answered.
-        stats.record_text_failure("chat", &anyhow::anyhow!("connection reset"));
-        let output = stats.snapshot();
-        assert_eq!(output["requests_failed"], 2);
-        assert_eq!(output["actual_cost_usd"], 0.02);
-        assert_eq!(output["unknown_cost_count"], 0);
-    }
-
-    /// The audio twin: a music stream that answered (and billed) but carried
-    /// no audio counts as one failed audio generation with its cost booked;
-    /// a receipt without a cost is an unknown charge, not a free one.
     #[test]
     fn failed_audio_generation_keeps_receipt_and_counts_no_file() {
         let stats = UsageStats::new();

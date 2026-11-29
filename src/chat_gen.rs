@@ -1,8 +1,3 @@
-//! Shared chat-completion (text/vision in -> text out): where the text-reply
-//! `/chat/completions` request is built and its response extracted. Used by
-//! the `chat_completion` MCP tool and [`crate::image_gen::describe_image`],
-//! which delegates here. (Audio output streams through `music_gen` instead.)
-
 use anyhow::{Context, Result};
 
 use crate::image_gen::{self, InputImage};
@@ -12,16 +7,10 @@ use crate::openrouter::{
     WebSearchOptions,
 };
 
-/// A chat reply: the assistant text plus what came with it - the reported USD
-/// cost, the generation id (for `get_generation`), the reasoning text (when
-/// the model exposes it), the raw response `annotations` (web-search
-/// citations, parsed-file records), the `finish_reason`, and the token counts.
 #[derive(Debug)]
 pub struct ChatResult {
     pub text: String,
     pub cost: Option<f64>,
-    /// OpenRouter's generation id (`gen-...`): the `X-Generation-Id` header,
-    /// else the body `id`. Absent only when the upstream sent neither.
     pub generation_id: Option<String>,
     pub reasoning: Option<String>,
     pub annotations: Vec<serde_json::Value>,
@@ -30,15 +19,7 @@ pub struct ChatResult {
     pub completion_tokens: Option<u64>,
 }
 
-/// Everything needed to issue one chat completion. With no `images`, `files`,
-/// `audio` or `videos` the user message is plain text; otherwise it is a
-/// multimodal message where each image is normalized to a data URL (JPEG,
-/// or PNG when it has alpha) capped at `max_image_dimension` (unused, and
-/// therefore any value, when `images` is empty). The caller is
-/// responsible for having verified the model accepts image input. `prompt` is
-/// assumed already validated as non-empty. Every optional control is passed
-/// through as given: the caller has already applied the "blank means absent"
-/// rule and rejected contradictions between them (`effort` + `max_tokens`).
+/// Sent as given: the caller has already dropped blanks and rejected contradictions.
 #[derive(Default)]
 pub struct ChatInputs<'a> {
     pub model: &'a str,
@@ -48,17 +29,9 @@ pub struct ChatInputs<'a> {
     pub max_tokens: Option<u64>,
     pub images: &'a [InputImage],
     pub max_image_dimension: u32,
-    /// Documents, already resolved to `file` parts (data URLs). Owned, like
-    /// `audio` and `videos`: each can be tens of MiB, so it moves into the
-    /// request instead of being copied.
     pub files: Vec<FilePart>,
-    /// Audio clips, already resolved to `input_audio` parts.
     pub audio: Vec<InputAudio>,
-    /// Videos, already resolved to `video_url` parts (URL or data URL).
     pub videos: Vec<VideoUrl>,
-    /// Reasoning effort (max, xhigh, high, medium, low, minimal, none). With
-    /// `reasoning_max_tokens` and `reasoning_exclude` all unset, no `reasoning`
-    /// object is sent, so the model keeps its catalog default.
     pub reasoning_effort: Option<&'a str>,
     pub reasoning_max_tokens: Option<u64>,
     pub reasoning_exclude: Option<bool>,
@@ -72,11 +45,10 @@ pub struct ChatInputs<'a> {
     pub response_format: Option<ResponseFormat>,
     pub plugins: Vec<Plugin>,
     pub web_search_options: Option<WebSearchOptions>,
-    /// Provider routing, already validated (chat takes routing fields only).
     pub provider: Option<ProviderRouting>,
 }
 
-/// The `reasoning` block, or `None` when nothing about reasoning was asked for.
+/// An absent `reasoning` keeps the model's catalog default_effort, which is not "off".
 fn reasoning(inputs: &ChatInputs<'_>) -> Option<Reasoning> {
     let block = Reasoning {
         effort: inputs.reasoning_effort.map(str::to_string),
@@ -87,10 +59,6 @@ fn reasoning(inputs: &ChatInputs<'_>) -> Option<Reasoning> {
         .then_some(block)
 }
 
-/// Build a chat request (optional system message, then the user message) and
-/// return the reply: text, generation id, cost and token counts, plus the
-/// reasoning, annotations and finish reason when present. Errors if the
-/// model returns no choices or empty content.
 pub async fn complete(client: &OpenRouterClient, inputs: ChatInputs<'_>) -> Result<ChatResult> {
     let reasoning = reasoning(&inputs);
     let mut messages = Vec::new();
@@ -107,19 +75,11 @@ pub async fn complete(client: &OpenRouterClient, inputs: ChatInputs<'_>) -> Resu
     let user_content = if !multimodal {
         Content::Text(inputs.prompt.to_string())
     } else {
-        // Multimodal user message: `prompt` verbatim, then each normalized input
-        // image, then files, audio and videos - a fixed order so a prompt that
-        // says "the second file" means the same thing on every call. Callers
-        // wanting the labeled-reference preamble (image_gen's "Reference
-        // images:" block) apply `assemble_prompt` themselves - it does not
-        // belong in a plain Q&A chat.
         let prepared =
             image_gen::prepare_inputs_async(inputs.images, inputs.max_image_dimension).await?;
         let mut parts = vec![ContentPart::Text {
             text: inputs.prompt.to_string(),
         }];
-        // `into_iter`: each data_url is a base64 image (hundreds of KB), so move it
-        // into the request rather than cloning every input image.
         for input in prepared {
             parts.push(ContentPart::ImageUrl {
                 image_url: ImageUrl {
@@ -161,7 +121,6 @@ pub async fn complete(client: &OpenRouterClient, inputs: ChatInputs<'_>) -> Resu
         max_tokens: inputs.max_tokens,
         top_p: inputs.top_p,
         top_k: inputs.top_k,
-        // Not trimmed: whitespace such as "\n" is a stop sequence's content.
         stop: inputs
             .stop
             .iter()
@@ -202,7 +161,6 @@ pub async fn complete(client: &OpenRouterClient, inputs: ChatInputs<'_>) -> Resu
     })
 }
 
-/// The parts of the first choice the result carries.
 struct FirstChoice {
     text: String,
     reasoning: Option<String>,
@@ -210,7 +168,6 @@ struct FirstChoice {
     finish_reason: Option<String>,
 }
 
-/// The first choice with non-empty text, or why there is none.
 fn first_choice(choices: Vec<Choice>, has_images: bool) -> Result<FirstChoice> {
     let choice = choices
         .into_iter()
@@ -256,9 +213,6 @@ mod tests {
         server
     }
 
-    /// The generation id reaches the result on success and rides on the
-    /// billing receipt when the reply is unusable (billed, but no text) - the
-    /// two paths `get_generation` and `record_failed_receipt` depend on.
     #[tokio::test]
     async fn complete_carries_the_generation_id_on_success_and_in_the_failure_receipt() {
         let server = mock_completion(serde_json::json!({

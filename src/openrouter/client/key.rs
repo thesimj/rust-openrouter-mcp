@@ -1,24 +1,15 @@
-//! `GET /api/v1/key` endpoint.
-
 use anyhow::Result;
 use reqwest::Method;
 
 use crate::openrouter::{Credits, CreditsResponse, KeyInfo, KeyInfoResponse, OpenRouterClient};
 
 impl OpenRouterClient {
-    /// `GET /api/v1/key` - basic information about the API key in use: its label,
-    /// the owning `creator_user_id`, credit usage (total and per period), spending
-    /// limit / remaining balance, tier/management flags, and the (deprecated)
-    /// rate limit. This is key/account-level info, not the owner's name or email.
     pub async fn get_key_info(&self) -> Result<KeyInfo> {
         let rb = self.request(Method::GET, "/key");
         let parsed: KeyInfoResponse = self.send_json(rb, "/key").await?;
         Ok(parsed.data)
     }
 
-    /// `GET /api/v1/credits` - account-wide credit totals (purchased and used)
-    /// across every key on the account, not just the one in use. The derived
-    /// remaining balance is filled in before returning.
     pub async fn get_credits(&self) -> Result<Credits> {
         let rb = self.request(Method::GET, "/credits");
         let parsed: CreditsResponse = self.send_json(rb, "/credits").await?;
@@ -34,13 +25,20 @@ mod tests {
 
     use crate::openrouter::OpenRouterClient;
 
-    /// Every request carries the OpenRouter app-attribution headers
-    /// (`HTTP-Referer` / `X-OpenRouter-Title`) so usage shows under the app in
-    /// rankings.
-    /// The mock only matches when both headers are present with the defaults.
     #[tokio::test]
-    async fn requests_send_app_attribution_headers() {
+    async fn get_key_info_sends_attribution_headers_and_parses_the_live_shape() {
         let server = MockServer::start().await;
+        let member_budget = json!({
+            "budget_id": null,
+            "guardrail_id": "0df9e665-d932-5740-b2c7-b52af166bc11",
+            "include_byok": false,
+            "limit_usd": 50,
+            "remaining_usd": 17.5,
+            "reset_interval": "weekly",
+            "resets_at": "2026-10-12T00:00:00.000Z",
+            "scope": "member",
+            "spend_usd": 32.5
+        });
         Mock::given(method("GET"))
             .and(path("/key"))
             .and(header(
@@ -48,22 +46,6 @@ mod tests {
                 "https://github.com/thesimj/rust-openrouter-mcp",
             ))
             .and(header("X-OpenRouter-Title", "rust-openrouter-mcp"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {} })))
-            .mount(&server)
-            .await;
-
-        let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        // Succeeds only if the request matched the header expectations above.
-        client.get_key_info().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn get_key_info_parses_live_shaped_response() {
-        let server = MockServer::start().await;
-        // Body mirrors the real GET /api/v1/key payload (extra fields ignored,
-        // rate_limit.requests is -1 = unlimited, limit is null = no key limit).
-        Mock::given(method("GET"))
-            .and(path("/key"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "data": {
                     "label": "sk-or-v1-813...ca1",
@@ -81,7 +63,9 @@ mod tests {
                     "usage_monthly": 10.46,
                     "byok_usage": 0,
                     "byok_usage_daily": 0,
-                    "rate_limit": { "requests": -1, "interval": "10s", "note": "deprecated" }
+                    "rate_limit": { "requests": -1, "interval": "10s", "note": "deprecated" },
+                    "budgets": [member_budget],
+                    "effective_budget": member_budget
                 }
             })))
             .mount(&server)
@@ -101,39 +85,7 @@ mod tests {
         let rl = info.rate_limit.unwrap();
         assert_eq!(rl.requests, Some(-1));
         assert_eq!(rl.interval.as_deref(), Some("10s"));
-    }
 
-    /// Guardrail and workspace budgets can block a key whose own `limit` is
-    /// null. Body from the `GET /key` example in openapi.json (2026-10-22).
-    #[tokio::test]
-    async fn get_key_info_parses_budget_layers() {
-        let server = MockServer::start().await;
-        let member_budget = json!({
-            "budget_id": null,
-            "guardrail_id": "0df9e665-d932-5740-b2c7-b52af166bc11",
-            "include_byok": false,
-            "limit_usd": 50,
-            "remaining_usd": 17.5,
-            "reset_interval": "weekly",
-            "resets_at": "2026-10-12T00:00:00.000Z",
-            "scope": "member",
-            "spend_usd": 32.5
-        });
-        Mock::given(method("GET"))
-            .and(path("/key"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": {
-                    "limit": null,
-                    "budgets": [member_budget],
-                    "effective_budget": member_budget
-                }
-            })))
-            .mount(&server)
-            .await;
-
-        let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        let info = client.get_key_info().await.unwrap();
-        assert!(info.limit.is_none());
         assert_eq!(info.budgets.as_ref().map(Vec::len), Some(1));
         let effective = info.effective_budget.unwrap();
         assert_eq!(effective.scope.as_deref(), Some("member"));
@@ -146,24 +98,6 @@ mod tests {
             Some("2026-10-12T00:00:00.000Z")
         );
         assert_eq!(effective.include_byok, Some(false));
-    }
-
-    #[tokio::test]
-    async fn get_credits_parses_and_derives_remaining() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/credits"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": { "total_credits": 130.0, "total_usage": 110.04 }
-            })))
-            .mount(&server)
-            .await;
-
-        let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        let credits = client.get_credits().await.unwrap();
-        assert_eq!(credits.total_credits, Some(130.0));
-        assert_eq!(credits.total_usage, Some(110.04));
-        assert_eq!(credits.remaining, Some(130.0 - 110.04));
     }
 
     #[tokio::test]

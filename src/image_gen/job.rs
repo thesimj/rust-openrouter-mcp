@@ -1,6 +1,3 @@
-//! Image-generation job orchestration: fan out variants, save outputs, write the
-//! sidecar manifest, and return a lean summary.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,11 +11,8 @@ use crate::openrouter::OpenRouterClient;
 
 use super::{GenContent, GenerateRequest, GeneratedImage, build_gen_content, generate_core};
 
-/// Avoid multiplying large base64 reference-image request bodies across every
-/// requested variant at once. Four still provides useful API parallelism.
 const MAX_CONCURRENT_VARIANTS: usize = 4;
 
-/// Outcome of one variant generation (an image, or a per-variant error).
 pub struct VariantOutcome {
     pub index: usize,
     pub seed: Option<u64>,
@@ -26,10 +20,6 @@ pub struct VariantOutcome {
     pub result: Result<GeneratedImage>,
 }
 
-/// Generate `variants` images concurrently (at most [`MAX_CONCURRENT_VARIANTS`]
-/// in flight). With a base seed each variant uses `base + index` for
-/// reproducible, distinct outputs. A failed variant is captured in its `result`
-/// without aborting the others. Returned ordered by index.
 pub async fn generate_variants(
     client: &OpenRouterClient,
     req: &GenerateRequest,
@@ -37,16 +27,10 @@ pub async fn generate_variants(
     content: GenContent,
 ) -> Vec<VariantOutcome> {
     let base_seed = req.seed;
-    // saturating_add: a base seed near u64::MAX must not overflow-panic.
     let seed_for = |i: usize| base_seed.map(|s| s.saturating_add(i as u64));
-    // One shared copy of the request and the pre-built content (the normalized
-    // reference images already live in `GenContent` behind one Arc, and inline
-    // input bytes are `Arc<[u8]>`, so this clone is cheap).
     let req = Arc::new(req.clone());
     let content = Arc::new(content);
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_VARIANTS));
-    // Dropping this set aborts every outstanding variant, including tasks
-    // waiting for a permit, when the caller cancels the job.
     let mut tasks = tokio::task::JoinSet::new();
     let mut indices = std::collections::HashMap::new();
     for i in 0..variants {
@@ -88,10 +72,6 @@ pub async fn generate_variants(
     outcomes
 }
 
-/// Output path for one variant. A single variant uses `base` with the given
-/// extension. Multiple variants get a `-var-<seed>-<index>` suffix.
-/// Seeds use at least four digits, and indices use at least three digits.
-/// Without a seed, the suffix contains only the index.
 pub fn variant_output_path(
     base: &Path,
     seed: Option<u64>,
@@ -100,24 +80,19 @@ pub fn variant_output_path(
     ext: &str,
 ) -> PathBuf {
     let marker = |index: String| match seed {
-        // The index stays unique even if seed stepping saturates at u64::MAX.
         Some(s) => format!("{s:04}-{index}"),
         None => index,
     };
     crate::output::numbered_path(base, "var", marker, index_zero_based, total, ext)
 }
 
-/// One saved image in a job's lean summary.
 pub struct ImageSummary {
     pub path: PathBuf,
     pub seed: Option<u64>,
-    /// `None` when the size of a saved SVG cannot be read.
     pub dimensions: Option<(u32, u32)>,
     pub check: Option<image_io::DimensionCheck>,
 }
 
-/// Result of a full generation job: the saved images, the manifest path, plus
-/// aggregated dimension warnings and per-variant errors.
 pub struct JobSummary {
     pub model: String,
     pub manifest_path: PathBuf,
@@ -127,18 +102,12 @@ pub struct JobSummary {
     pub billing: crate::billing::Totals,
 }
 
-/// Run a generation job: fan out `variants` in parallel, save each output (with
-/// the provider's actual format), write the sidecar manifest, and return a lean
-/// summary.
 pub async fn run_job(
     client: &OpenRouterClient,
     req: &GenerateRequest,
     variants: usize,
     base_output: &Path,
 ) -> Result<JobSummary> {
-    // Normalize input images once, up front - reused for every variant request
-    // and for the manifest (a read/decode failure fails the whole job before any
-    // generation, so no spend occurs).
     let prepared = super::prepare_inputs_async(&req.images, req.max_image_dimension).await?;
     let input_images: Vec<InputImageMeta> = req
         .images
@@ -174,7 +143,6 @@ pub async fn run_job(
     Ok(save_outcomes(req, base_output, input_images, warnings, outcomes).await)
 }
 
-/// Delivery and receipt for one image, independent of batch aggregation.
 struct VariantDelivery {
     meta: VariantMeta,
     image: Option<ImageSummary>,
@@ -211,8 +179,6 @@ async fn deliver_variant(
             meta.cost = img.cost;
             let ext = image_io::extension_for(&img.mime);
             let path = variant_output_path(base_output, outcome.seed, outcome.index, variants, ext);
-            // Isolate a write failure to this variant rather than aborting
-            // the whole batch (the image was generated and paid for).
             match crate::output::write_bytes(&path, &img.bytes).await {
                 Ok(()) => {
                     let check = img.dimensions.map(|(width, height)| {
@@ -271,7 +237,6 @@ async fn deliver_variant(
     }
 }
 
-/// Persist outcomes independently from generation so delivery failures retain billing.
 async fn save_outcomes(
     req: &GenerateRequest,
     base_output: &Path,
@@ -334,45 +299,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn variant_output_path_single_uses_base_with_ext() {
-        let p = variant_output_path(Path::new("out/hero.png"), Some(1200), 0, 1, "jpg");
-        assert_eq!(p, PathBuf::from("out/hero.jpg"));
+    fn variant_output_path_names_by_seed_or_index() {
+        for (case, base, seed, index, count, ext, want) in [
+            (
+                "single uses base",
+                "out/hero.png",
+                Some(1200),
+                0,
+                1,
+                "jpg",
+                "out/hero.jpg",
+            ),
+            (
+                "first seed",
+                "out/hero.png",
+                Some(1000),
+                0,
+                4,
+                "png",
+                "out/hero-var-1000-001.png",
+            ),
+            (
+                "last seed",
+                "out/hero.png",
+                Some(1003),
+                3,
+                4,
+                "png",
+                "out/hero-var-1003-004.png",
+            ),
+            (
+                "small seed padded",
+                "hero.png",
+                Some(42),
+                0,
+                4,
+                "png",
+                "hero-var-0042-001.png",
+            ),
+            (
+                "no seed",
+                "hero.png",
+                None,
+                9,
+                12,
+                "png",
+                "hero-var-010.png",
+            ),
+        ] {
+            assert_eq!(
+                variant_output_path(Path::new(base), seed, index, count, ext),
+                PathBuf::from(want),
+                "{case}"
+            );
+        }
+
+        let extreme_seed_paths: std::collections::HashSet<_> = (0..16)
+            .map(|i| {
+                variant_output_path(
+                    Path::new("probe.png"),
+                    Some(u64::MAX.saturating_add(i as u64)),
+                    i,
+                    16,
+                    "png",
+                )
+            })
+            .collect();
+        assert_eq!(extreme_seed_paths.len(), 16);
     }
 
-    #[test]
-    fn variant_output_path_names_by_seed() {
-        // base seed 1000 -> variants 1000, 1001, ...
-        let p1 = variant_output_path(Path::new("out/hero.png"), Some(1000), 0, 4, "png");
-        let p2 = variant_output_path(Path::new("out/hero.png"), Some(1003), 3, 4, "png");
-        assert_eq!(p1, PathBuf::from("out/hero-var-1000-001.png"));
-        assert_eq!(p2, PathBuf::from("out/hero-var-1003-004.png"));
-    }
-
-    #[test]
-    fn variant_output_path_pads_small_seed_to_four_digits() {
-        let p = variant_output_path(Path::new("hero.png"), Some(42), 0, 4, "png");
-        assert_eq!(p, PathBuf::from("hero-var-0042-001.png"));
-    }
-
-    #[test]
-    fn variant_output_path_falls_back_to_index_without_seed() {
-        // No seed (provider randomizes) -> zero-padded index, sorts for 10+.
-        let p = variant_output_path(Path::new("hero.png"), None, 9, 12, "png");
-        assert_eq!(p, PathBuf::from("hero-var-010.png"));
-    }
-
-    #[test]
-    fn manifest_path_is_stem_dot_manifest_json() {
-        assert_eq!(
-            crate::manifest::path(Path::new("out/hero.png")),
-            PathBuf::from("out/hero.manifest.json")
-        );
-    }
-
-    /// The manifest doc says it holds "the full request settings" - the
-    /// four new image knobs (quality/output_format/background/
-    /// output_compression) must actually round-trip onto disk, not just live in
-    /// the request struct.
     #[tokio::test]
     async fn run_job_records_the_new_image_knobs_in_the_manifest() {
         use wiremock::matchers::{method, path as wpath};
@@ -405,8 +400,11 @@ mod tests {
             }),
             ..crate::image_gen::tests::generate_request("openai/gpt-image-2")
         };
-        let base = std::env::temp_dir().join("openrouter-mcp-manifest-knobs-test/hero.png");
-        let summary = run_job(&client, &req, 1, &base).await.unwrap();
+        let dir = std::env::temp_dir().join("openrouter-mcp-manifest-knobs-test");
+        let summary = run_job(&client, &req, 1, &dir.join("hero.png"))
+            .await
+            .unwrap();
+        assert_eq!(summary.manifest_path, dir.join("hero.manifest.json"));
 
         let manifest_json = std::fs::read_to_string(&summary.manifest_path).unwrap();
         let manifest: serde_json::Value = serde_json::from_str(&manifest_json).unwrap();
@@ -436,7 +434,6 @@ mod audit_regression {
     async fn mixed_image_delivery_keeps_all_receipts_and_manifest_errors() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("outputs/image.png");
-        // A directory at one output path forces that write to fail on every OS.
         std::fs::create_dir_all(variant_output_path(&base, None, 0, 4, "png")).unwrap();
         let image = |cost, id: &str| GeneratedImage {
             bytes: vec![1, 2, 3],
@@ -488,8 +485,6 @@ mod audit_regression {
         assert_eq!(manifest["variants"][2]["generation_id"], "decode-failed");
     }
 
-    /// An SVG whose size cannot be read gets no size check: no "0:0" aspect
-    /// and no "requested image_size 1K but image is ~0.5K" warning.
     #[tokio::test]
     async fn unknown_svg_size_skips_the_dimension_check() {
         let dir = tempfile::tempdir().unwrap();
@@ -527,21 +522,6 @@ mod audit_regression {
         assert!(variant.get("width").is_none(), "{variant}");
     }
 
-    #[test]
-    fn extreme_seed_variants_keep_distinct_output_paths() {
-        let paths: std::collections::HashSet<_> = (0..16)
-            .map(|i| {
-                variant_output_path(
-                    Path::new("probe.png"),
-                    Some(u64::MAX.saturating_add(i as u64)),
-                    i,
-                    16,
-                    "png",
-                )
-            })
-            .collect();
-        assert_eq!(paths.len(), 16);
-    }
     #[tokio::test]
     async fn cancelling_variants_aborts_waiting_requests() {
         use wiremock::matchers::{method, path};

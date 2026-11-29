@@ -1,15 +1,9 @@
-//! `POST /api/v1/rerank`.
-
 use anyhow::Result;
 use reqwest::Method;
 
 use crate::openrouter::{OpenRouterClient, RerankBody, RerankResponse};
 
 impl OpenRouterClient {
-    /// `POST /api/v1/rerank` - synchronous document reranking. Returns the
-    /// decoded body plus the `X-Generation-Id` header. A 2xx whose body cannot
-    /// be decoded keeps a billing receipt on the error; an HTTP failure
-    /// surfaces the upstream error body (bounded to `MAX_ERROR_BODY_CHARS`).
     pub async fn rerank(&self, req: &RerankBody) -> Result<(RerankResponse, Option<String>)> {
         let rb = self.request(Method::POST, "/rerank").json(req);
         self.send_json_receipted(rb, "/rerank").await
@@ -37,9 +31,6 @@ mod tests {
         }
     }
 
-    /// The documented body (query, documents array, top_n, provider.order)
-    /// reaches the wire; results and usage come back typed with the
-    /// `X-Generation-Id` header.
     #[tokio::test]
     async fn rerank_sends_the_body_and_returns_results_with_generation_id() {
         let server = MockServer::start().await;

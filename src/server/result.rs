@@ -1,7 +1,3 @@
-//! Tool-result construction: error mapping, the synchronous text-call tail,
-//! job envelopes, inline preview/media encoding, and the shared background-job
-//! spawn/wait flow used by the image and video tools.
-
 use base64::Engine;
 use rmcp::{
     ErrorData, RoleServer,
@@ -15,76 +11,43 @@ use crate::tasks::{JobReservation, Status, TaskKind, TaskSnapshot};
 
 use super::OpenRouterServer;
 
-/// Default seconds to wait inline before returning a task id for a slow job.
 pub(crate) const DEFAULT_WAIT_SECONDS: u64 = 10;
 
-/// Default inline wait for video: video takes 30s-several minutes, so the
-/// fast-return window almost always yields `pending` and the caller polls
-/// get_result.
 pub(crate) const DEFAULT_VIDEO_WAIT_SECONDS: u64 = 20;
 
-/// Longest inline wait a caller may ask for. The `wait_seconds` schemas state
-/// the same 1-60 range.
 const MAX_WAIT_SECONDS: u64 = 60;
 
-/// The inline wait for a job: the caller's `wait_seconds`, else `default`,
-/// clamped to 1..=[`MAX_WAIT_SECONDS`].
 pub(crate) fn resolve_wait_seconds(requested: Option<u64>, default: u64) -> u64 {
     requested.unwrap_or(default).clamp(1, MAX_WAIT_SECONDS)
 }
 
-/// Longest-side cap (px) for the inline preview embedded in a tool result. The
-/// full-resolution image always stays on disk; this only bounds the base64 copy
-/// sent to the client so generated images render without bloating context.
-/// ~1568px is Claude's image sweet spot (larger is downsampled client-side).
 const PREVIEW_MAX_SIDE: u32 = 1568;
 
-/// Most inline previews embedded in a single tool result. Many-variant jobs can
-/// produce up to 16 images; base64-embedding every one would bloat the client's
-/// context, so any beyond this cap are reported by path in the JSON block only.
 const MAX_INLINE_PREVIEWS: usize = 4;
 
-/// Largest generated image file read back to build its inline preview.
 const MAX_PREVIEW_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Tool results building inline previews at once. Past it, a result carries
-/// the saved paths only, with a note saying so.
 const MAX_CONCURRENT_PREVIEWS: usize = 4;
 
-/// Most inline media blocks (audio / video ResourceLinks) attached to a result.
 const MAX_INLINE_MEDIA: usize = 4;
 
-/// Largest audio file embedded inline as a base64 AudioContent block. Larger
-/// files bloat the client's context badly, so they are reported by path only
-/// (the file is always saved to disk regardless).
 pub(crate) const MAX_INLINE_AUDIO_BYTES: usize = 4 * 1024 * 1024;
 
-/// Render `value` as a pretty-JSON text block: the first (often only)
-/// content block of a tool result. Media tools append their inline blocks
-/// to `content` afterwards.
 pub(crate) fn json_text_result(value: &serde_json::Value) -> Result<CallToolResult, ErrorData> {
     let body = serde_json::to_string_pretty(value)
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
     Ok(CallToolResult::success(vec![ContentBlock::text(body)]))
 }
 
-/// A failed call as a tool error, with its whole cause chain. `{e}` and
-/// `to_string()` on an `anyhow::Error` print only the outermost context
-/// ("failed to decode ..."), which hides the reason.
 pub(crate) fn internal_error_from(e: &anyhow::Error) -> ErrorData {
     ErrorData::internal_error(format!("{e:#}"), None)
 }
 
-/// [`internal_error_from`] for input rejected before any upstream call.
 pub(crate) fn invalid_params_from(e: &anyhow::Error) -> ErrorData {
     ErrorData::invalid_params(format!("{e:#}"), None)
 }
 
 impl OpenRouterServer {
-    /// The shared tail of the synchronous text-out tools (chat, describe,
-    /// transcribe, embed, rerank, decide): record the outcome in the usage
-    /// stats, then render the success or return the failure. Success is
-    /// recorded only here, after the result was fully extracted.
     pub(crate) async fn finish_text_call<T>(
         &self,
         model: &str,
@@ -105,8 +68,6 @@ impl OpenRouterServer {
     }
 }
 
-/// Append non-empty `warnings`/`errors` arrays to a job result object. Shared by
-/// the image, video, and audio envelope builders.
 pub(crate) fn attach_warnings_errors(
     v: &mut serde_json::Value,
     warnings: &[String],
@@ -120,7 +81,6 @@ pub(crate) fn attach_warnings_errors(
     }
 }
 
-/// Collect the on-disk paths of the generated images in a job envelope.
 fn envelope_image_paths(env: &serde_json::Value) -> Vec<String> {
     env.get("images")
         .and_then(|v| v.as_array())
@@ -134,7 +94,6 @@ fn envelope_image_paths(env: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Collect the on-disk paths of the generated clips in a video job envelope.
 fn envelope_video_paths(env: &serde_json::Value) -> Vec<(String, String)> {
     env.get("videos")
         .and_then(|v| v.as_array())
@@ -155,12 +114,6 @@ fn envelope_video_paths(env: &serde_json::Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Build a `ResourceLink` content block for each generated clip path. rmcp has
-/// no native video content block. Links use absolute file URIs and the saved
-/// media type. Clients need access to the server filesystem to open them.
-/// The JSON also carries each path. Capped at [`MAX_INLINE_MEDIA`].
-///
-/// Blocking: does a filesystem stat per path - run via `spawn_blocking`.
 fn video_resource_link_blocks(paths: &[(String, String)]) -> Vec<ContentBlock> {
     paths
         .iter()
@@ -178,9 +131,6 @@ fn video_resource_link_blocks(paths: &[(String, String)]) -> Vec<ContentBlock> {
         .collect()
 }
 
-/// True when `bytes` is a PNG whose longest side already fits `max_side`, so it
-/// can be sent inline verbatim without a decode/resize/re-encode round-trip.
-/// [`crate::image_io::decode_dimensions`] only reads the header, so this is cheap.
 fn is_png_within_bound(bytes: &[u8], max_side: u32) -> bool {
     crate::image_io::sniff_mime(bytes) == Some("image/png")
         && crate::image_io::decode_dimensions(bytes)
@@ -188,15 +138,6 @@ fn is_png_within_bound(bytes: &[u8], max_side: u32) -> bool {
             .unwrap_or(false)
 }
 
-/// Turn the generated images' paths into inline image content blocks so the
-/// client (e.g. Claude Desktop) renders them, not just their paths. Reads each
-/// path from disk, downscales to [`PREVIEW_MAX_SIDE`] (or passes an already-small
-/// PNG through untouched), and base64-encodes it as a PNG `image` block. Caps the
-/// count at [`MAX_INLINE_PREVIEWS`]; unreadable/undecodable files are skipped (the
-/// JSON text block still reports their paths), so this never fails the call.
-///
-/// Blocking: does disk I/O and image decode/encode - run it via `spawn_blocking`,
-/// never directly on the async runtime.
 fn encode_preview_blocks(paths: &[String]) -> Vec<ContentBlock> {
     paths
         .iter()
@@ -218,19 +159,6 @@ fn encode_preview_blocks(paths: &[String]) -> Vec<ContentBlock> {
         .collect()
 }
 
-/// Decide whether to embed generated media inline for the connected client:
-/// image previews, video resource links, and audio blocks.
-///
-/// Why this is client-dependent: a local CLI (Claude Code) shares the
-/// filesystem, so a returned path *is* the file - inline base64 only bloats
-/// context. Claude Desktop, by contrast, runs the MCP server in a sandbox whose
-/// filesystem the app can't read, so a path is useless and the bytes must be
-/// returned inline or the output is stranded.
-///
-/// `OPENROUTER_MCP_IMAGE_PREVIEWS` overrides detection: `always` / `never`
-/// (anything else, or unset, means `auto`). The `.mcpb` connector sets `always`.
-/// In `auto` we return previews for every client *except* the local-filesystem
-/// CLI (`claude-code`), so the failure-prone case (Desktop) is covered by default.
 pub(crate) fn client_wants_inline_previews(ctx: &RequestContext<RoleServer>) -> bool {
     match std::env::var("OPENROUTER_MCP_IMAGE_PREVIEWS")
         .ok()
@@ -249,9 +177,6 @@ pub(crate) fn client_wants_inline_previews(ctx: &RequestContext<RoleServer>) -> 
     !client.contains("claude-code")
 }
 
-/// Build the full tool result for a task: its [`snapshot_to_envelope`] JSON as
-/// a text block, followed (when `inline_previews` and the job completed) by an
-/// inline preview of each generated image or a link to each clip.
 pub(crate) async fn job_call_result(
     task_id: &str,
     snap: &TaskSnapshot,
@@ -276,7 +201,6 @@ pub(crate) async fn job_call_result(
         match snap.kind {
             TaskKind::Video => {
                 let paths = envelope_video_paths(&env);
-                // A filesystem stat per clip is blocking I/O; keep it off the worker.
                 let links =
                     crate::resources::run_blocking(move || Ok(video_resource_link_blocks(&paths)))
                         .await
@@ -286,9 +210,6 @@ pub(crate) async fn job_call_result(
             TaskKind::Image => {
                 let paths = envelope_image_paths(&env);
                 let total = paths.len();
-                // Reading + decoding + resizing + re-encoding images is blocking CPU
-                // and disk I/O; run it off the async worker so concurrent tool calls
-                // (e.g. get_result polls) aren't stalled behind it.
                 let previews =
                     crate::resources::run_blocking(move || Ok(encode_preview_blocks(&paths)))
                         .await
@@ -307,9 +228,6 @@ pub(crate) async fn job_call_result(
     Ok(result)
 }
 
-/// Wrap a task snapshot into the response envelope returned by `generate_image`
-/// (fast path) and `get_result`: the completed result, an error, or a pending
-/// note - always carrying `task_id`, `status`, and `kind`.
 fn snapshot_to_envelope(task_id: &str, snap: &TaskSnapshot) -> serde_json::Value {
     let mut env = match &snap.status {
         Status::Completed(result) => result.clone(),
@@ -325,22 +243,10 @@ fn snapshot_to_envelope(task_id: &str, snap: &TaskSnapshot) -> serde_json::Value
     env
 }
 
-/// Outcome of a background generation job, returned by the closure passed to
-/// [`OpenRouterServer::spawn_job_and_wait`].
-///
-/// - `Ok(result_json)` : the job produced output; `result_json` is stored as the
-///   completed task result and the closure has already recorded stats.
-/// - `Err(message)`    : the job failed (or produced nothing); `message` is stored
-///   as the task error and the closure has already recorded stats.
 pub(crate) type JobOutcome = Result<serde_json::Value, String>;
 
 impl OpenRouterServer {
-    /// Shared background-job flow used by `generate_image` and `generate_video`:
-    /// register a pending task of `kind`, run `run` on a background tokio task
-    /// (it owns recording stats and returns the lean result JSON or an error
-    /// message), wait up to `wait` seconds for it, then snapshot the task and
-    /// build the tool result (with inline previews when requested). The job keeps
-    /// running past the timeout, storing its result for `get_result`.
+    /// The task can be evicted before the final snapshot: report pending, never panic (release builds abort).
     pub(crate) async fn spawn_job_and_wait<F, Fut>(
         &self,
         kind: TaskKind,
@@ -385,20 +291,12 @@ impl OpenRouterServer {
         let Some(done) = self.tasks.start(reservation, async move { run(ctx).await }) else {
             return Ok(Self::admission_error());
         };
-        // Only the completion receiver expires. The registry continues owning the job.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(wait), done).await;
-        // Not guaranteed present despite the insert above: a concurrent call's
-        // prune can evict this entry once it is terminal. Release builds set
-        // `panic = "abort"`, so an `expect` here would take down the whole server
-        // rather than failing one call. Reporting "pending" is the least-wrong
-        // answer available - the caller's follow-up `get_result` will say
-        // `unknown task_id`, but the generated file is still on disk.
         let snap = self
             .tasks
             .snapshot(&task_id)
             .unwrap_or_else(|| TaskSnapshot::pending(kind));
         let mut result = job_call_result(&task_id, &snap, inline_previews).await?;
-        // A lookup may succeed for a failed job, but the original generation failed.
         if matches!(snap.status, Status::Failed(_)) {
             result.is_error = Some(true);
         }
@@ -406,17 +304,11 @@ impl OpenRouterServer {
     }
 }
 
-/// The cloned client + stats handles a background job needs; passed to the job
-/// closure so it can record stats and call the generators.
 pub(crate) struct OpenRouterClientCtx {
     pub(crate) client: crate::openrouter::OpenRouterClient,
     pub(crate) stats: UsageStats,
 }
 
-/// Read `path` (capped at [`MAX_INLINE_AUDIO_BYTES`]) and encode it as a
-/// native audio content block for sandboxed clients. `None` when the file is
-/// too large or unreadable - the path is still in the JSON either way. Shared
-/// by the speech and music tools.
 pub(crate) async fn inline_audio_block(
     path: std::path::PathBuf,
     mime: String,
@@ -455,8 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_preview_blocks_reads_existing_and_skips_missing() {
-        // A valid PNG on disk yields one image block.
+    fn encode_preview_blocks_read_existing_skip_missing_and_cap_at_the_limit() {
         let png = base64::engine::general_purpose::STANDARD
             .decode(valid_png_b64())
             .unwrap();
@@ -479,17 +370,8 @@ mod tests {
         assert_eq!(v["mimeType"], "image/png");
         assert!(!v["data"].as_str().unwrap().is_empty());
 
-        // No images array -> no paths -> no blocks.
         assert!(envelope_image_paths(&json!({ "status": "completed" })).is_empty());
-    }
 
-    #[test]
-    fn encode_preview_blocks_caps_at_the_limit() {
-        // Write more readable PNGs than the cap; only MAX_INLINE_PREVIEWS render.
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(valid_png_b64())
-            .unwrap();
-        let dir = std::env::temp_dir();
         let paths: Vec<String> = (0..MAX_INLINE_PREVIEWS + 3)
             .map(|i| {
                 let p = dir.join(format!("openrouter-mcp-cap-{i}.png"));
@@ -502,72 +384,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_call_result_emits_video_resource_link_when_inline() {
-        // A completed video job with a clip on disk yields a file:// ResourceLink
-        // (rmcp 3 has no native video block) when the client wants inline media.
+    async fn job_call_result_gates_media_blocks_on_the_flag() {
         let clip = std::env::temp_dir().join("openrouter-mcp-clip.mp4");
         std::fs::write(&clip, b"FAKE-MP4-BYTES").unwrap();
-        let snap = TaskSnapshot {
+        let video = TaskSnapshot {
             kind: TaskKind::Video,
             status: Status::Completed(json!({
                 "videos": [ { "path": clip.to_string_lossy() } ],
             })),
         };
-
-        let res = job_call_result("task-v", &snap, true).await.unwrap();
-        let link = serde_json::to_value(&res).unwrap()["content"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["type"] == "resource_link")
-            .cloned()
-            .expect("a video resource_link block is present");
-        assert_eq!(link["mimeType"], "video/mp4");
-        assert!(link["uri"].as_str().unwrap().starts_with("file://"));
-
-        // With inline media off, only the JSON text block remains.
-        let res_off = job_call_result("task-v", &snap, false).await.unwrap();
-        assert!(
-            !serde_json::to_value(&res_off).unwrap()["content"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|c| c["type"] == "resource_link"),
-        );
-    }
-
-    #[tokio::test]
-    async fn job_call_result_gates_previews_on_the_flag() {
         let good = std::env::temp_dir().join("openrouter-mcp-gate-good.png");
         let png = base64::engine::general_purpose::STANDARD
             .decode(valid_png_b64())
             .unwrap();
         std::fs::write(&good, &png).unwrap();
-        let snap = TaskSnapshot {
+        let image = TaskSnapshot {
             kind: TaskKind::Image,
             status: Status::Completed(json!({
                 "images": [ { "path": good.to_string_lossy() } ],
             })),
         };
-
-        let has_image = |res: &CallToolResult| {
-            serde_json::to_value(res).unwrap()["content"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|c| c["type"] == "image")
-        };
-        // Desktop-style: previews on. CLI-style: text only.
-        let result = |snap, previews| job_call_result("task-i", snap, previews);
-        assert!(has_image(&result(&snap, true).await.unwrap()));
-        assert!(!has_image(&result(&snap, false).await.unwrap()));
-
-        // A pending job never carries a preview, even with previews enabled.
         let pending = TaskSnapshot {
             kind: TaskKind::Image,
             status: Status::Pending,
         };
-        assert!(!has_image(&result(&pending, true).await.unwrap()));
+
+        for (case, snap, inline, block_type, present) in [
+            ("video inline", &video, true, "resource_link", true),
+            ("video not inline", &video, false, "resource_link", false),
+            ("image inline", &image, true, "image", true),
+            ("image not inline", &image, false, "image", false),
+            ("pending inline", &pending, true, "image", false),
+        ] {
+            let res = job_call_result("task", snap, inline).await.unwrap();
+            let content = serde_json::to_value(&res).unwrap()["content"].clone();
+            let block = content
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == block_type)
+                .cloned();
+            assert_eq!(block.is_some(), present, "{case}: {content}");
+            if let Some(link) = block.filter(|_| block_type == "resource_link") {
+                assert_eq!(link["mimeType"], "video/mp4", "{case}");
+                assert!(
+                    link["uri"].as_str().unwrap().starts_with("file://"),
+                    "{case}"
+                );
+            }
+        }
     }
 }
 

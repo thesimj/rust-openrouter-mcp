@@ -1,4 +1,3 @@
-//! Shared limits for blocking preparation and file input.
 use anyhow::{Context, Result, ensure};
 use std::{
     io::Read,
@@ -7,19 +6,13 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-/// Most entries in one input list (images, files, audio, video, references):
-/// OpenRouter's image `input_references` allow 16, and every other list
-/// shares the cap.
+/// OpenRouter image `input_references` allow 16; every other input list shares the cap.
 pub(crate) const MAX_INPUTS_PER_LIST: usize = 16;
 pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
-/// Blocking preparation jobs (file reads, image decode and encode) run at once
-/// on Tokio's blocking pool; later ones wait for a slot.
 const MAX_BLOCKING_JOBS: usize = 4;
 
-/// Run blocking `work` off the async runtime, at most [`MAX_BLOCKING_JOBS`] at
-/// a time.
 pub(crate) async fn run_blocking<T, F>(work: F) -> Result<T>
 where
     T: Send + 'static,
@@ -42,7 +35,6 @@ where
         .await
         .context("blocking capacity closed")?;
     tokio::task::spawn_blocking(move || {
-        // Cancellation cannot release capacity while blocking work still runs.
         let _permit = permit;
         work()
     })
@@ -99,12 +91,32 @@ fn open_regular_file(path: &Path) -> Result<std::fs::File> {
 mod tests {
     use super::*;
     #[test]
-    fn file_limit_accepts_boundary_and_rejects_excess() {
+    fn read_file_limited_accepts_the_boundary_and_rejects_excess_and_special_files() {
         let path = std::env::temp_dir().join(format!("bounded-file-{}", std::process::id()));
         std::fs::write(&path, b"1234").unwrap();
         assert_eq!(read_file_limited(&path, 4).unwrap(), b"1234");
         assert!(read_file_limited(&path, 3).is_err());
         std::fs::remove_file(path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("input.png");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            for (case, special) in [("fifo", fifo.as_path()), ("device", Path::new("/dev/zero"))] {
+                let error = read_file_limited(special, 100).unwrap_err();
+                assert!(
+                    error.to_string().contains("not a regular file"),
+                    "{case}: {error}"
+                );
+            }
+        }
     }
     #[tokio::test]
     async fn cancelled_blocking_awaiter_keeps_capacity_until_work_exits() {
@@ -113,7 +125,6 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let active = tokio::spawn(run_blocking_with_capacity(capacity.clone(), move || {
             started.send(()).unwrap();
-            // Dropping the sender also releases this worker if an assertion fails.
             let _ = wait.recv();
             Ok(())
         }));
@@ -136,33 +147,5 @@ mod tests {
         .unwrap();
         assert_eq!(result, 42);
         assert_eq!(capacity.available_permits(), 1);
-    }
-}
-
-#[cfg(all(test, unix))]
-mod special_file_tests {
-    use super::*;
-    #[test]
-    fn fifo_is_rejected_without_waiting_for_a_writer() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("input.png");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let error = read_file_limited(&path, 100).unwrap_err();
-        assert!(error.to_string().contains("not a regular file"));
-    }
-    #[test]
-    fn device_is_rejected() {
-        assert!(
-            read_file_limited(Path::new("/dev/zero"), 100)
-                .unwrap_err()
-                .to_string()
-                .contains("not a regular file")
-        );
     }
 }

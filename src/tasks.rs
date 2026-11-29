@@ -1,14 +1,3 @@
-//! In-memory async job registry shared by the MCP tools.
-//!
-//! Generation jobs run on background tasks; this registry tracks their status
-//! and result so `generate_image` and `generate_video` can hand back a task id
-//! when a job outlives the fast-return window, and `get_result` can fetch it
-//! later. It is kind-agnostic (image and video) so the same registry is reused.
-//!
-//! Tasks are per server process and are lost on restart (stdio MCP servers are
-//! per client session); any images or clips already written stay on disk
-//! regardless.
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -17,7 +6,6 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::{sync::oneshot, task::JoinSet};
 
-/// What a task produces. Video reuses this same async registry.
 #[derive(Clone, Copy)]
 pub enum TaskKind {
     Image,
@@ -33,11 +21,9 @@ impl TaskKind {
     }
 }
 
-/// Where a task is in its lifecycle.
 #[derive(Clone, Debug)]
 pub enum Status {
     Pending,
-    /// The lean result object (paths, dims, manifest, ...).
     Completed(Value),
     Failed(String),
 }
@@ -53,7 +39,6 @@ const MAX_PENDING_TASKS: usize = 32;
 const TERMINAL_TASK_TTL: Duration = Duration::from_secs(60 * 60);
 
 impl Status {
-    /// The status name a response reports.
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Status::Pending => "pending",
@@ -63,13 +48,11 @@ impl Status {
     }
 }
 
-/// A read-only view of a task for building a response.
 pub struct TaskSnapshot {
     pub kind: TaskKind,
     pub status: Status,
 }
 
-/// Process-local registry of generation jobs, cheaply cloneable (shared `Arc`).
 #[derive(Clone, Default)]
 pub struct TaskRegistry {
     inner: Arc<Mutex<HashMap<String, TaskEntry>>>,
@@ -82,7 +65,6 @@ struct Supervisor {
     closed: bool,
 }
 
-/// Owns admission while preparing and running a job. Drop always releases it.
 pub(crate) struct JobReservation {
     id: String,
     kind: TaskKind,
@@ -185,7 +167,6 @@ impl TaskRegistry {
         }
     }
 
-    /// Register a new pending task.
     #[cfg(test)]
     pub fn insert_pending(&self, id: &str, kind: TaskKind) -> bool {
         self.insert(id, kind)
@@ -214,7 +195,6 @@ impl TaskRegistry {
         true
     }
 
-    /// Mark a task completed with its result.
     #[cfg(test)]
     pub fn complete(&self, id: &str, result: Value) {
         if let Some(entry) = self.inner.lock().unwrap().get_mut(id) {
@@ -223,7 +203,6 @@ impl TaskRegistry {
         }
     }
 
-    /// Mark a task failed with an error message.
     #[cfg(test)]
     pub fn fail(&self, id: &str, error: String) {
         if let Some(entry) = self.inner.lock().unwrap().get_mut(id) {
@@ -232,14 +211,7 @@ impl TaskRegistry {
         }
     }
 
-    /// Snapshot a task's current state, or `None` if the id is unknown.
-    ///
-    /// Reads before pruning, deliberately: when every other entry is pending,
-    /// the job that just completed is the only terminal one and so the one the
-    /// cap loop evicts. Pruning first meant a caller could evict the very
-    /// result it was asking for - so a finished job answered "unknown task_id"
-    /// while its output sat on disk. The prune still runs on every call, just
-    /// one step later.
+    /// Reads before pruning: pruning first could evict the finished result being polled.
     pub fn snapshot(&self, id: &str) -> Option<TaskSnapshot> {
         let mut guard = self.inner.lock().unwrap();
         let snap = guard.get(id).map(|entry| TaskSnapshot {
@@ -252,7 +224,6 @@ impl TaskRegistry {
 }
 
 impl TaskSnapshot {
-    /// A "still running" snapshot for a task the registry can no longer show.
     pub(crate) fn pending(kind: TaskKind) -> Self {
         Self {
             kind,
@@ -261,9 +232,6 @@ impl TaskSnapshot {
     }
 }
 
-/// Drop expired terminal tasks, then evict the results that finished longest
-/// ago until the registry is within its retention bound. Pending jobs are
-/// never evicted.
 fn prune_terminal(entries: &mut HashMap<String, TaskEntry>, now: Instant) {
     entries.retain(|_, entry| {
         entry
@@ -317,7 +285,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_tasks_are_evicted_at_the_retention_bound() {
+    async fn retention_bound_evicts_the_result_that_finished_longest_ago() {
         let reg = TaskRegistry::new();
         for i in 0..=MAX_RETAINED_TASKS {
             let id = format!("task-{i}");
@@ -330,21 +298,13 @@ mod tests {
             reg.snapshot(&format!("task-{MAX_RETAINED_TASKS}"))
                 .is_some()
         );
-    }
 
-    /// Over the bound, the result that finished longest ago goes first - not
-    /// the task created first. A long job is created early and finishes late;
-    /// evicting it by creation time lost a result seconds after it was ready.
-    #[test]
-    fn prune_evicts_the_result_that_finished_longest_ago() {
         let start = Instant::now();
         let finished_at = |seconds: u64| TaskEntry {
             kind: TaskKind::Image,
             status: Status::Completed(json!({})),
             finished_at: Some(start + Duration::from_secs(seconds)),
         };
-        // The long video was created first (task ids are sequential) but
-        // finished last.
         let mut entries = HashMap::new();
         entries.insert("task-1".to_string(), finished_at(100));
         for i in 2..=MAX_RETAINED_TASKS + 1 {
@@ -355,20 +315,9 @@ mod tests {
         assert!(entries.contains_key("task-1"));
     }
 
-    /// A poll must not evict the entry it is polling for. `snapshot` prunes on
-    /// every call and the cap loop evicts a *terminal* entry - so
-    /// pruning before the lookup meant asking about a just-finished job was what
-    /// destroyed it, and the caller got `unknown task_id` while the generated
-    /// file sat on disk. Reads first, prunes second.
-    ///
-    /// Getting over the bound takes pending jobs: `insert_pending` prunes too,
-    /// but pending entries are never evicted, so a burst of in-flight jobs is
-    /// what holds the registry above `MAX_RETAINED_TASKS`. That is precisely the
-    /// state a long-running generation completes into.
     #[tokio::test]
     async fn polling_a_just_finished_task_does_not_evict_it() {
         let reg = TaskRegistry::new();
-        // Construct an overfull legacy state directly; admission now prevents it.
         {
             let mut entries = reg.inner.lock().unwrap();
             for i in 0..=MAX_RETAINED_TASKS {
@@ -382,7 +331,6 @@ mod tests {
                 );
             }
         }
-        // Nothing is terminal yet, so the registry sits one over the bound.
         reg.complete("task-0", json!({"i": 0}));
 
         let snap = reg.snapshot("task-0");
@@ -395,8 +343,6 @@ mod tests {
             panic!("not completed: {:?}", snap.status);
         };
         assert_eq!(result["i"], 0);
-        // The prune still runs, just after the read: now that task-0 is terminal
-        // and the registry is over its bound, the next call reclaims it.
         assert!(reg.snapshot("task-0").is_none());
     }
 }
@@ -405,7 +351,7 @@ mod tests {
 mod audit_regression {
     use super::*;
     #[tokio::test]
-    async fn pending_limit_rejects_work_and_reopens_after_completion() {
+    async fn pending_limit_rejects_work_and_reopens_after_completion_or_a_dropped_reservation() {
         let registry = TaskRegistry::new();
         for i in 0..MAX_PENDING_TASKS {
             assert!(registry.insert_pending(&i.to_string(), TaskKind::Image));
@@ -414,9 +360,7 @@ mod audit_regression {
         assert!(registry.snapshot("excess").is_none());
         registry.complete("0", serde_json::json!({}));
         assert!(registry.insert_pending("next", TaskKind::Video));
-    }
-    #[tokio::test]
-    async fn dropping_reservation_marks_failure_and_reopens_capacity() {
+
         let registry = TaskRegistry::new();
         let mut reservations: Vec<_> = (0..MAX_PENDING_TASKS)
             .map(|_| registry.reserve(TaskKind::Image).unwrap())

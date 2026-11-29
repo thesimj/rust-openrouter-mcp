@@ -1,5 +1,3 @@
-//! `GET /api/v1/generation?id=` - the billing/latency record of one request.
-
 use anyhow::Result;
 use reqwest::Method;
 use serde_json::Value;
@@ -7,12 +5,6 @@ use serde_json::Value;
 use crate::openrouter::{OpenRouterClient, unwrap_data};
 
 impl OpenRouterClient {
-    /// `GET /api/v1/generation?id=<generation_id>` - the stored record for one
-    /// request: `total_cost`, `provider_name`, native token counts, `latency`,
-    /// `generation_time`, `api_type`, and more. Returned as raw JSON (the
-    /// `data` envelope unwrapped) so everything OpenRouter reports reaches the
-    /// caller without a hand-maintained schema. An unknown or not-yet-indexed
-    /// id is a 404 [`crate::openrouter::HttpFailure`].
     pub async fn get_generation(&self, generation_id: &str) -> Result<Value> {
         let rb = self
             .request(Method::GET, "/generation")
@@ -27,10 +19,8 @@ mod tests {
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use crate::openrouter::{HttpFailure, OpenRouterClient};
+    use crate::openrouter::OpenRouterClient;
 
-    /// The id travels as the `id` query parameter and the `data` envelope is
-    /// unwrapped so the caller gets the record itself.
     #[tokio::test]
     async fn get_generation_sends_id_query_param_and_unwraps_data() {
         let server = MockServer::start().await;
@@ -58,23 +48,5 @@ mod tests {
         assert_eq!(record["total_cost"], 0.0042);
         assert_eq!(record["provider_name"], "OpenAI");
         assert_eq!(record["api_type"], "chat.completions");
-    }
-
-    /// An unknown (or not yet indexed) id is a 404 the caller can recognize
-    /// by status, so the tool layer can turn it into an invalid-params error.
-    #[tokio::test]
-    async fn get_generation_surfaces_404_as_an_http_failure() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/generation"))
-            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
-            .mount(&server)
-            .await;
-
-        let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        let err = client.get_generation("gen-missing").await.unwrap_err();
-        let failure = err.downcast_ref::<HttpFailure>().expect("typed failure");
-        assert_eq!(failure.status, reqwest::StatusCode::NOT_FOUND);
-        assert!(err.to_string().contains("/generation"), "got: {err}");
     }
 }

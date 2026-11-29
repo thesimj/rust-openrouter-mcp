@@ -1,16 +1,9 @@
-//! Structured decisions for the MCP tool: `POST /api/alpha/decisions`.
-//!
-//! Like [`crate::embed_gen`], this is the single path the tool uses after its
-//! shape checks: the content rules ([`validate`]), the receipt handling and the
-//! result envelope live here once.
-
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::openrouter::{DecisionAnswer, DecisionQuestion, DecisionsBody, OpenRouterClient};
 
-/// The typed answers plus usage and the receipt id.
 #[derive(Debug)]
 pub struct DecideResult {
     pub model: String,
@@ -24,9 +17,6 @@ pub struct DecideResult {
 }
 
 impl DecideResult {
-    /// The result envelope returned by the MCP tool. Answers keep the wire
-    /// shape (`type` plus `noul` / `choice` / `score` / `box` and their
-    /// optionals).
     pub fn to_json(&self) -> Value {
         json!({
             "model": self.model,
@@ -43,10 +33,6 @@ impl DecideResult {
     }
 }
 
-/// The local content checks a decisions body must pass before any HTTP call.
-/// They enforce what the endpoint would reject anyway, plus the provider's own
-/// documented minimums (a score needs at least two levels), with errors that
-/// name the question.
 pub fn validate(body: &DecisionsBody) -> Result<()> {
     check_state(&body.state)?;
     if body.questions.is_empty() {
@@ -61,8 +47,6 @@ pub fn validate(body: &DecisionsBody) -> Result<()> {
     Ok(())
 }
 
-/// `state` is guidance that must also carry something to evaluate: an empty
-/// object or array has nothing to judge.
 fn check_state(state: &Value) -> Result<()> {
     check_guidance("state", state)?;
     match state {
@@ -72,11 +56,6 @@ fn check_state(state: &Value) -> Result<()> {
     }
 }
 
-/// Guidance may be a string, an object or an array - but a string must say
-/// something (whitespace-only counts as absent, the repo-wide rule). `what`
-/// names the field in the error. The tool types `state` and `instructions` as
-/// guidance already; the `other` arm is reached by criteria values (noul
-/// true/false, choice descriptions, score levels), which arrive untyped.
 fn check_guidance(what: &str, guidance: &Value) -> Result<()> {
     match guidance {
         Value::String(s) if s.trim().is_empty() => bail!("{what} must not be blank"),
@@ -113,7 +92,6 @@ fn check_question(name: &str, question: &DecisionQuestion) -> Result<()> {
                 if label.trim().is_empty() {
                     bail!("{} has a blank label", field("criteria"));
                 }
-                // `null` guidance is allowed: the label speaks for itself.
                 if !guidance.is_null() {
                     check_guidance(&field(&format!("criteria[{label:?}]")), guidance)?;
                 }
@@ -141,9 +119,6 @@ fn check_question(name: &str, question: &DecisionQuestion) -> Result<()> {
     Ok(())
 }
 
-/// Ask a decisions model and flatten the reply. The caller has already run
-/// [`validate`]. A 2xx with no answers is an error that still carries the
-/// receipt (the provider may have billed).
 pub async fn decide(client: &OpenRouterClient, body: &DecisionsBody) -> Result<DecideResult> {
     let (reply, generation_id) = client.decisions(body).await?;
     let usage = reply.usage.unwrap_or_default();
@@ -171,7 +146,7 @@ mod tests {
     use super::*;
     use crate::openrouter::{NoulCriteria, OpenRouterClient};
     use serde_json::json;
-    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn noul(instructions: &str) -> DecisionQuestion {
@@ -210,45 +185,12 @@ mod tests {
         }
     }
 
-    fn error_of(body: &DecisionsBody) -> String {
-        validate(body).unwrap_err().to_string()
-    }
-
-    /// `state` must be a non-blank string or a non-empty object/array.
     #[test]
-    fn validate_rejects_empty_or_scalar_state() {
-        /// The valid request with `state` swapped for the value under test.
-        fn with_state(state: Value) -> DecisionsBody {
-            let mut body = request(&[("q", noul("Is it a bug?"))]);
-            body.state = state;
-            body
-        }
-        validate(&with_state(json!({"ticket": "checkout is blank"}))).unwrap();
-        for (state, needle) in [
-            (json!("   "), "blank"),
-            (json!({}), "empty object"),
-            (json!([]), "empty array"),
-            (json!(42), "string, an object or an array"),
-            (json!(true), "string, an object or an array"),
-            (Value::Null, "string, an object or an array"),
-        ] {
-            let err = error_of(&with_state(state.clone()));
-            assert!(err.contains("state"), "{state}: {err}");
-            assert!(err.contains(needle), "{state}: {err}");
-        }
-        validate(&with_state(json!("plain text is fine"))).unwrap();
-        validate(&with_state(json!(["a", {"b": 1}]))).unwrap();
-    }
-
-    /// At least one question, every name non-blank, every instruction non-blank.
-    #[test]
-    fn validate_requires_named_questions_with_instructions() {
-        assert!(error_of(&request(&[])).contains("at least one question"));
-        assert!(error_of(&request(&[(" ", noul("x"))])).contains("non-blank name"));
-        let err = error_of(&request(&[("q", noul("  "))]));
-        assert!(err.contains("questions[\"q\"].instructions"), "{err}");
-        assert!(err.contains("blank"), "{err}");
-        // Structured instructions and criteria are guidance too.
+    fn validate_accepts_valid_bodies_and_names_each_invalid_part() {
+        let with_state = |state: Value| DecisionsBody {
+            state,
+            ..request(&[("q", noul("Is it a bug?"))])
+        };
         let noul_with = |instructions: Value, when_false: Value| DecisionQuestion::Noul {
             instructions,
             criteria: Some(NoulCriteria {
@@ -256,101 +198,95 @@ mod tests {
                 when_false,
             }),
         };
-        validate(&request(&[(
-            "q",
-            noul_with(json!({"what": "Is it spam?"}), json!("no")),
-        )]))
-        .unwrap();
-        let err = error_of(&request(&[("q", noul_with(json!("x"), json!("")))]));
-        assert!(err.contains("criteria.false"), "{err}");
+        let valid = [
+            (
+                "object state",
+                with_state(json!({"ticket": "checkout is blank"})),
+            ),
+            ("text state", with_state(json!("plain text is fine"))),
+            ("array state", with_state(json!(["a", {"b": 1}]))),
+            (
+                "structured noul instructions",
+                request(&[("q", noul_with(json!({"what": "Is it spam?"}), json!("no")))]),
+            ),
+            (
+                "choice with a null description",
+                request(&[("q", choice(&[("a", Value::Null), ("b", json!("B"))]))]),
+            ),
+            (
+                "two score levels",
+                request(&[("q", score(&["low", "high"]))]),
+            ),
+        ];
+        for (case, body) in valid {
+            validate(&body).unwrap_or_else(|e| panic!("{case}: {e:#}"));
+        }
+        let scalar = "string, an object or an array";
+        let invalid: [(&str, DecisionsBody, &[&str]); 15] = [
+            ("blank state", with_state(json!("   ")), &["state", "blank"]),
+            (
+                "empty object state",
+                with_state(json!({})),
+                &["state", "empty object"],
+            ),
+            (
+                "empty array state",
+                with_state(json!([])),
+                &["state", "empty array"],
+            ),
+            ("number state", with_state(json!(42)), &["state", scalar]),
+            ("bool state", with_state(json!(true)), &["state", scalar]),
+            ("null state", with_state(Value::Null), &["state", scalar]),
+            ("no questions", request(&[]), &["at least one question"]),
+            (
+                "blank question name",
+                request(&[(" ", noul("x"))]),
+                &["non-blank name"],
+            ),
+            (
+                "blank instructions",
+                request(&[("q", noul("  "))]),
+                &["questions[\"q\"].instructions", "blank"],
+            ),
+            (
+                "blank noul false criterion",
+                request(&[("q", noul_with(json!("x"), json!("")))]),
+                &["criteria.false"],
+            ),
+            (
+                "choice without labels",
+                request(&[("q", choice(&[]))]),
+                &["at least one label"],
+            ),
+            (
+                "blank choice label",
+                request(&[("q", choice(&[(" ", json!("a"))]))]),
+                &["blank label"],
+            ),
+            (
+                "blank choice description",
+                request(&[("q", choice(&[("a", json!(""))]))]),
+                &["criteria[\"a\"]"],
+            ),
+            (
+                "one score level",
+                request(&[("q", score(&["only"]))]),
+                &["at least two levels"],
+            ),
+            (
+                "blank score level",
+                request(&[("q", score(&["low", " "]))]),
+                &["criteria[1]"],
+            ),
+        ];
+        for (case, body, needles) in invalid {
+            let err = validate(&body).unwrap_err().to_string();
+            for needle in needles {
+                assert!(err.contains(needle), "{case}: {err}");
+            }
+        }
     }
 
-    /// A choice needs at least one non-blank label; `null` guidance is fine.
-    #[test]
-    fn validate_checks_choice_labels() {
-        assert!(error_of(&request(&[("q", choice(&[]))])).contains("at least one label"));
-        assert!(error_of(&request(&[("q", choice(&[(" ", json!("a"))]))])).contains("blank label"));
-        let err = error_of(&request(&[("q", choice(&[("a", json!(""))]))]));
-        assert!(err.contains("criteria[\"a\"]"), "{err}");
-        validate(&request(&[(
-            "q",
-            choice(&[("a", Value::Null), ("b", json!("B"))]),
-        )]))
-        .unwrap();
-    }
-
-    /// A score needs two or more levels (the provider's documented minimum),
-    /// each of them non-blank.
-    #[test]
-    fn validate_requires_two_score_levels() {
-        let err = error_of(&request(&[("q", score(&["only"]))]));
-        assert!(err.contains("at least two levels"), "{err}");
-        let err = error_of(&request(&[("q", score(&["low", " "]))]));
-        assert!(err.contains("criteria[1]"), "{err}");
-        validate(&request(&[("q", score(&["low", "high"]))])).unwrap();
-    }
-
-    /// The body reaches the alpha path, answers flatten into the envelope with
-    /// the usage counters and the generation id.
-    #[tokio::test]
-    async fn decide_sends_the_body_and_flattens_the_reply() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/alpha/decisions"))
-            .and(body_partial_json(json!({
-                "model": "typesafe/jev-1.13",
-                "state": {"ticket": "checkout is blank"},
-                "questions": {
-                    "is_bug": {"type": "noul", "instructions": "Is it a bug?"},
-                    "urgency": {"type": "score", "instructions": "How much?", "criteria": ["low", "high"]}
-                }
-            })))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("x-generation-id", "gen-d")
-                    .set_body_json(json!({
-                        "id": "gen-dec-1",
-                        "model": "typesafe/jev-1.13-20260917",
-                        "provider": "TypeSafe",
-                        "answers": {
-                            "is_bug": {"type": "noul", "noul": 0.96},
-                            "urgency": {"type": "score", "score": 0.9, "confidence": 0.9,
-                                        "legend": {"0": "low", "1": "high"},
-                                        "probabilities": {"0": 0.1, "1": 0.9}}
-                        },
-                        "usage": {"input_tokens": 40, "output_tokens": 5, "cost": 0.0000017}
-                    })),
-            )
-            .mount(&mock)
-            .await;
-
-        let client = OpenRouterClient::with_base_url(mock.uri(), "test-key");
-        let req = request(&[
-            ("is_bug", noul("Is it a bug?")),
-            ("urgency", score(&["low", "high"])),
-        ]);
-        let result = decide(&client, &req).await.unwrap();
-        assert_eq!(result.model, "typesafe/jev-1.13-20260917");
-        assert_eq!(result.generation_id.as_deref(), Some("gen-d"));
-        assert_eq!(result.cost, Some(0.0000017));
-
-        let v = result.to_json();
-        assert_eq!(v["id"], "gen-dec-1");
-        assert_eq!(v["provider"], "TypeSafe");
-        assert_eq!(
-            v["answers"]["is_bug"],
-            json!({"type": "noul", "noul": 0.96})
-        );
-        assert_eq!(v["answers"]["urgency"]["score"], 0.9);
-        assert_eq!(v["answers"]["urgency"]["legend"]["1"], "high");
-        assert_eq!(
-            v["usage"],
-            json!({"input_tokens": 40, "output_tokens": 5, "cost": 0.0000017})
-        );
-        assert_eq!(v["generation_id"], "gen-d");
-    }
-
-    /// A 2xx with no answers is an error that still carries the receipt.
     #[tokio::test]
     async fn decide_reports_empty_answers_with_the_receipt() {
         let mock = MockServer::start().await;

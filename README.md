@@ -117,8 +117,8 @@ Generic MCP client config:
 | `get_usage_stats` | This process's request and cost counters. |
 | `reset_usage_stats` | Clear those counters. Needs `confirm: true`. |
 
-Every tool description tells the assistant which `list_models` filter finds
-the right kind of model, for example `output_modalities="transcription"`.
+Every tool that takes a model names the `list_models` filter that finds one,
+for example `output_modalities="transcription"`.
 
 ## Provider routing and passthrough
 
@@ -130,7 +130,9 @@ rerank_documents, make_decisions): `order`, `only`, `ignore`, `allow_fallbacks`,
 `require_parameters`, `zdr`, `sort` (plus `sort_partition`). `generate_image`
 takes the subset `order`, `only`, `ignore`, `allow_fallbacks`, `sort` (plus
 `sort_partition`). `generate_audio` and `transcribe_audio` take the data-policy
-keys `zdr` and `data_collection` (`"allow"` or `"deny"`).
+keys `zdr` and `data_collection` (`"allow"` or `"deny"`). `generate_video` takes
+`order`, `only`, `ignore` and `data_collection`. Video has no fallback, so use
+`only` to force one provider.
 
 ```json
 { "provider": { "order": ["anthropic", "google-vertex"], "allow_fallbacks": false } }
@@ -138,7 +140,7 @@ keys `zdr` and `data_collection` (`"allow"` or `"deny"`).
 
 **Passthrough** (every tool with a `provider` object): `options`, keyed by
 provider slug, holding that provider's own parameters. Only the provider that
-serves the request receives them. `generate_video` takes `options` only.
+serves the request receives them.
 
 ```json
 { "provider": { "options": { "deepgram": { "diarize": true } } } }
@@ -147,7 +149,8 @@ serves the request receives them. `generate_video` takes `options` only.
 That example turns on speaker labels for a Deepgram transcription. Other common
 uses: `{"openai": {"instructions": "speak like a calm narrator"}}` on speech,
 `{"black-forest-labs": {"steps": 28, "guidance": 3.5}}` on FLUX images,
-`{"google-vertex": {"negativePrompt": "people, text"}}` on Veo video. Run
+`{"google-vertex": {"parameters": {"negativePrompt": "people, text"}}}` on Veo
+video (only Veo nests its options under `parameters`). Run
 `describe_model` to see which keys a provider accepts.
 
 ## Decisions
@@ -202,19 +205,6 @@ Version checks need no API key. All other arguments exit with status 2 and
 print a usage line on stderr.
 
 Existing client configurations from earlier versions keep working unchanged.
-The MCP tools replace the former CLI commands (`models`, `image`, `chat`, ...).
-
-For former CLI workflows:
-
-- Have the client read prompt files and send their text as `prompt` or `input`.
-- Send a JSON object in `json_schema` instead of a schema filename.
-- Combine the output directory and filename into one `output` path.
-- Poll `get_result` while an image or video job reports `pending`. Keep the MCP session open.
-- For images, specify `size`, or both `aspect_ratio` and `image_size`.
-- For video, specify `duration` and `with_audio`. Also specify `aspect_ratio` or `size` unless supplying a first or last frame.
-- Use `list_models` for discovery and `describe_model` for detailed pricing, including video SKUs.
-
-Generated files and manifests still save to disk. MCP records prompt provenance as `inline`.
 
 ## Configuration
 

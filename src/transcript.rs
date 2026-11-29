@@ -1,23 +1,14 @@
-//! Pure views over a `/audio/transcriptions` response body: the compact
-//! summary `transcribe_audio` returns in place of a saved response, and the
-//! speaker turns its `normalize` option adds.
-
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-/// How many characters of the transcript text the summary previews.
 const PREVIEW_CHARS: usize = 300;
 
-/// A pause longer than this between two words starts a new turn.
 const TURN_GAP_SECONDS: f64 = 4.0;
 
-/// The `words[].type` of a non-speech tag such as "(laughter)".
 const AUDIO_EVENT: &str = "audio_event";
 
-/// The compact summary of a response body. A field is present only when its
-/// source is in the body.
 pub(crate) fn summarize(body: &Value) -> Map<String, Value> {
     let mut summary = Map::new();
     let usage = body.get("usage");
@@ -69,9 +60,6 @@ pub(crate) fn summarize(body: &Value) -> Map<String, Value> {
     summary
 }
 
-/// Speaker turns built from the body's words, or an empty list when the body
-/// has no words. A turn ends when the speaker changes or after a pause longer
-/// than [`TURN_GAP_SECONDS`].
 pub(crate) fn turns(body: &Value) -> Vec<Value> {
     let mut turns: Vec<Turn> = Vec::new();
     let mut previous_end = None;
@@ -102,7 +90,6 @@ pub(crate) fn turns(body: &Value) -> Vec<Value> {
     turns.into_iter().map(Turn::into_json).collect()
 }
 
-/// One speaker's uninterrupted run of words.
 struct Turn<'a> {
     speaker: Option<&'a Value>,
     start: Option<f64>,
@@ -111,8 +98,6 @@ struct Turn<'a> {
 }
 
 impl Turn<'_> {
-    /// Providers send each word without its surrounding spaces, so words are
-    /// joined with one space.
     fn extend(&mut self, text: &str, start: Option<f64>, end: Option<f64>) {
         if !text.is_empty() {
             if !self.text.is_empty() {
@@ -134,7 +119,6 @@ impl Turn<'_> {
     }
 }
 
-/// The body's `words`, without audio-event tags.
 fn spoken_words(body: &Value) -> impl Iterator<Item = &Value> {
     body.get("words")
         .and_then(Value::as_array)
@@ -143,8 +127,6 @@ fn spoken_words(body: &Value) -> impl Iterator<Item = &Value> {
         .filter(|word| word.get("type").and_then(Value::as_str) != Some(AUDIO_EVENT))
 }
 
-/// `first_word_s`, `last_word_s` and `max_gap_s`, from the words that carry
-/// those times.
 fn insert_word_timing(summary: &mut Map<String, Value>, words: &[&Value]) {
     let first_start = words
         .iter()
@@ -167,9 +149,6 @@ fn insert_word_timing(summary: &mut Map<String, Value>, words: &[&Value]) {
     );
 }
 
-/// Seconds spoken per speaker, keyed by the speaker's string form, read from
-/// the words when any word names a speaker, else from the segments; `None`
-/// when neither does (no diarization).
 fn speaker_totals<'a>(
     body: &'a Value,
     words: &[&'a Value],
@@ -205,15 +184,12 @@ fn speaker_totals<'a>(
     Some(totals)
 }
 
-/// The speaker of a word or segment: its `speaker` index, else its
-/// `speaker_label`.
 fn speaker(item: &Value) -> Option<&Value> {
     ["speaker", "speaker_label"]
         .into_iter()
         .find_map(|key| present(Some(item), key))
 }
 
-/// A speaker id as an object key: a string as it is, a number as written.
 fn speaker_key(speaker: &Value) -> String {
     match speaker {
         Value::String(label) => label.clone(),
@@ -221,7 +197,6 @@ fn speaker_key(speaker: &Value) -> String {
     }
 }
 
-/// Numbers in numeric order, then labels in text order.
 fn speaker_order(a: &Value, b: &Value) -> Ordering {
     match (a.as_f64(), b.as_f64()) {
         (Some(a), Some(b)) => a.total_cmp(&b),
@@ -231,7 +206,6 @@ fn speaker_order(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-/// `item[key]` when it is present and not null.
 fn present<'a>(item: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     item?.get(key).filter(|value| !value.is_null())
 }
@@ -240,8 +214,6 @@ fn seconds(item: &Value, key: &str) -> Option<f64> {
     item.get(key).and_then(Value::as_f64)
 }
 
-/// Sums and differences of float seconds pick up noise such as
-/// 0.30000000000000004; a millisecond is finer than any word timestamp.
 fn round_to_ms(seconds: f64) -> f64 {
     (seconds * 1000.0).round() / 1000.0
 }
@@ -262,111 +234,119 @@ mod tests {
     }
 
     #[test]
-    fn summary_reads_usage_text_and_word_timing() {
-        let body = json!({
-            "text": "hello there friend",
-            "language": "en",
-            "duration": 12.5,
-            "segments": [{"id": 0, "text": "hello there friend"}],
-            "words": [
-                word("hello", 0.5, 1.0, json!(0)),
-                word("there", 1.25, 2.0, json!(1)),
-                word("friend", 9.5, 10.0, json!(0)),
-            ],
-            "usage": {"cost": 0.0717, "seconds": 12.5}
-        });
-        let summary = summarize(&body);
-        assert_eq!(summary["cost"], 0.0717);
-        assert_eq!(summary["usage_seconds"], 12.5);
-        assert_eq!(summary["language"], "en");
-        assert_eq!(summary["duration"], 12.5);
-        assert_eq!(summary["text_chars"], 18);
-        assert_eq!(summary["preview"], "hello there friend");
-        assert_eq!(summary["segments"], 1);
-        assert_eq!(summary["words"], 3);
-        assert_eq!(summary["speakers"], json!([0, 1]));
-        assert_eq!(summary["speaker_seconds"], json!({"0": 1.0, "1": 0.75}));
-        assert_eq!(summary["first_word_s"], 0.5);
-        assert_eq!(summary["last_word_s"], 10.0);
-        assert_eq!(summary["max_gap_s"], 7.5);
+    fn summary_reports_only_the_fields_the_body_has() {
+        for (case, body, want) in [
+            (
+                "diarized verbose body",
+                json!({
+                    "text": "hello there friend",
+                    "language": "en",
+                    "duration": 12.5,
+                    "segments": [{"id": 0, "text": "hello there friend"}],
+                    "words": [
+                        word("hello", 0.5, 1.0, json!(0)),
+                        word("there", 1.25, 2.0, json!(1)),
+                        word("friend", 9.5, 10.0, json!(0)),
+                    ],
+                    "usage": {"cost": 0.0717, "seconds": 12.5}
+                }),
+                json!({
+                    "cost": 0.0717,
+                    "usage_seconds": 12.5,
+                    "language": "en",
+                    "duration": 12.5,
+                    "text_chars": 18,
+                    "preview": "hello there friend",
+                    "segments": 1,
+                    "words": 3,
+                    "first_word_s": 0.5,
+                    "last_word_s": 10.0,
+                    "max_gap_s": 7.5,
+                    "speakers": [0, 1],
+                    "speaker_seconds": {"0": 1.0, "1": 0.75}
+                }),
+            ),
+            (
+                "text and cost only",
+                json!({"text": "hi", "usage": {"cost": 0.001}}),
+                json!({"cost": 0.001, "text_chars": 2, "preview": "hi"}),
+            ),
+        ] {
+            assert_eq!(Value::Object(summarize(&body)), want, "{case}");
+        }
     }
 
     #[test]
-    fn summary_without_words_keeps_only_the_fields_it_has() {
-        let body = json!({"text": "hi", "usage": {"cost": 0.001}});
-        let summary = summarize(&body);
-        assert_eq!(
-            Value::Object(summary),
-            json!({"cost": 0.001, "text_chars": 2, "preview": "hi"})
-        );
-    }
-
-    #[test]
-    fn summary_keys_string_speaker_labels_by_their_text() {
+    fn summary_reads_speakers_from_words_then_segments() {
         let label = |text, start, end, label: &str| json!({"word": text, "start": start, "end": end, "speaker_label": label});
-        let body = json!({
-            "text": "a b c",
-            "words": [
-                label("a", 0.0, 1.0, "speaker_1"),
-                label("b", 1.0, 1.5, "speaker_0"),
-                label("c", 1.5, 3.0, "speaker_1"),
-            ]
-        });
-        let summary = summarize(&body);
-        assert_eq!(summary["speakers"], json!(["speaker_0", "speaker_1"]));
-        assert_eq!(
-            summary["speaker_seconds"],
-            json!({"speaker_0": 0.5, "speaker_1": 2.5})
-        );
-    }
-
-    #[test]
-    fn summary_prefers_the_speaker_index_over_its_label() {
-        let body = json!({
-            "text": "a",
-            "words": [{"word": "a", "start": 0.0, "end": 1.0, "speaker": 3, "speaker_label": "speaker_3"}]
-        });
-        assert_eq!(summarize(&body)["speakers"], json!([3]));
-    }
-
-    #[test]
-    fn summary_sorts_numeric_speakers_numerically() {
-        let body = json!({
-            "text": "a b c",
-            "words": [
-                word("a", 0.0, 1.0, json!(10)),
-                word("b", 1.0, 2.0, json!(2)),
-                word("c", 2.0, 3.0, json!(10)),
-            ]
-        });
-        assert_eq!(summarize(&body)["speakers"], json!([2, 10]));
-    }
-
-    #[test]
-    fn summary_reads_speakers_from_segments_when_words_have_none() {
-        let body = json!({
-            "text": "a b",
-            "segments": [
-                {"start": 0.0, "end": 4.0, "text": "a", "speaker": 1},
-                {"start": 4.0, "end": 5.0, "text": "b", "speaker": 0}
-            ],
-            "words": [{"word": "a", "start": 0.0, "end": 1.0}]
-        });
-        let summary = summarize(&body);
-        assert_eq!(summary["speakers"], json!([0, 1]));
-        assert_eq!(summary["speaker_seconds"], json!({"0": 1.0, "1": 4.0}));
-    }
-
-    #[test]
-    fn summary_omits_speakers_without_diarization() {
-        let body = json!({
-            "text": "a",
-            "segments": [{"start": 0.0, "end": 1.0, "text": "a"}],
-            "words": [{"word": "a", "start": 0.0, "end": 1.0}]
-        });
-        let summary = summarize(&body);
-        assert!(!summary.contains_key("speakers"), "{summary:?}");
-        assert!(!summary.contains_key("speaker_seconds"), "{summary:?}");
+        for (case, body, want_speakers, want_seconds) in [
+            (
+                "string labels keyed by their text",
+                json!({
+                    "text": "a b c",
+                    "words": [
+                        label("a", 0.0, 1.0, "speaker_1"),
+                        label("b", 1.0, 1.5, "speaker_0"),
+                        label("c", 1.5, 3.0, "speaker_1"),
+                    ]
+                }),
+                Some(json!(["speaker_0", "speaker_1"])),
+                Some(json!({"speaker_0": 0.5, "speaker_1": 2.5})),
+            ),
+            (
+                "speaker index preferred over its label",
+                json!({
+                    "text": "a",
+                    "words": [{"word": "a", "start": 0.0, "end": 1.0, "speaker": 3, "speaker_label": "speaker_3"}]
+                }),
+                Some(json!([3])),
+                Some(json!({"3": 1.0})),
+            ),
+            (
+                "numeric speakers sorted numerically",
+                json!({
+                    "text": "a b c",
+                    "words": [
+                        word("a", 0.0, 1.0, json!(10)),
+                        word("b", 1.0, 2.0, json!(2)),
+                        word("c", 2.0, 3.0, json!(10)),
+                    ]
+                }),
+                Some(json!([2, 10])),
+                Some(json!({"10": 2.0, "2": 1.0})),
+            ),
+            (
+                "segments when words carry no speaker",
+                json!({
+                    "text": "a b",
+                    "segments": [
+                        {"start": 0.0, "end": 4.0, "text": "a", "speaker": 1},
+                        {"start": 4.0, "end": 5.0, "text": "b", "speaker": 0}
+                    ],
+                    "words": [{"word": "a", "start": 0.0, "end": 1.0}]
+                }),
+                Some(json!([0, 1])),
+                Some(json!({"0": 1.0, "1": 4.0})),
+            ),
+            (
+                "no diarization",
+                json!({
+                    "text": "a",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "a"}],
+                    "words": [{"word": "a", "start": 0.0, "end": 1.0}]
+                }),
+                None,
+                None,
+            ),
+        ] {
+            let summary = summarize(&body);
+            assert_eq!(summary.get("speakers"), want_speakers.as_ref(), "{case}");
+            assert_eq!(
+                summary.get("speaker_seconds"),
+                want_seconds.as_ref(),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -403,61 +383,52 @@ mod tests {
     }
 
     #[test]
-    fn turns_start_when_the_speaker_changes() {
-        let body = json!({
-            "words": [
-                word("Чи", 0.0, 0.4, json!(0)),
-                word("були", 0.5, 1.0, json!(0)),
-                word("так", 1.1, 1.5, json!(1)),
-                word("ні", 1.6, 2.0, json!(0)),
-            ]
-        });
-        assert_eq!(
-            turns(&body),
-            vec![
-                json!({"speaker": 0, "start": 0.0, "end": 1.0, "text": "Чи були"}),
-                json!({"speaker": 1, "start": 1.1, "end": 1.5, "text": "так"}),
-                json!({"speaker": 0, "start": 1.6, "end": 2.0, "text": "ні"}),
-            ]
-        );
-    }
-
-    #[test]
-    fn turns_start_after_a_pause_longer_than_four_seconds() {
-        let body = json!({
-            "words": [
-                word("one", 0.0, 1.0, json!(0)),
-                word("two", 5.0, 5.5, json!(0)),
-                word("three", 10.0, 10.5, json!(0)),
-            ]
-        });
-        // 1.0 -> 5.0 is exactly 4 s and stays in the turn; 5.5 -> 10.0 is longer.
-        assert_eq!(
-            turns(&body),
-            vec![
-                json!({"speaker": 0, "start": 0.0, "end": 5.5, "text": "one two"}),
-                json!({"speaker": 0, "start": 10.0, "end": 10.5, "text": "three"}),
-            ]
-        );
-    }
-
-    #[test]
-    fn turns_trim_word_spacing_and_omit_a_missing_speaker() {
-        let body = json!({
-            "words": [
-                {"word": " hello", "start": 0.0, "end": 0.5},
-                {"word": "world ", "start": 0.6, "end": 1.0},
-            ]
-        });
-        assert_eq!(
-            turns(&body),
-            vec![json!({"start": 0.0, "end": 1.0, "text": "hello world"})]
-        );
-    }
-
-    #[test]
-    fn turns_are_empty_without_words() {
-        assert!(turns(&json!({"text": "hi"})).is_empty());
-        assert!(turns(&json!({"text": "hi", "words": []})).is_empty());
+    fn turns_split_on_a_speaker_change_or_a_long_pause() {
+        for (case, body, want) in [
+            (
+                "speaker change",
+                json!({
+                    "words": [
+                        word("Чи", 0.0, 0.4, json!(0)),
+                        word("були", 0.5, 1.0, json!(0)),
+                        word("так", 1.1, 1.5, json!(1)),
+                        word("ні", 1.6, 2.0, json!(0)),
+                    ]
+                }),
+                vec![
+                    json!({"speaker": 0, "start": 0.0, "end": 1.0, "text": "Чи були"}),
+                    json!({"speaker": 1, "start": 1.1, "end": 1.5, "text": "так"}),
+                    json!({"speaker": 0, "start": 1.6, "end": 2.0, "text": "ні"}),
+                ],
+            ),
+            (
+                "pause longer than four seconds",
+                json!({
+                    "words": [
+                        word("one", 0.0, 1.0, json!(0)),
+                        word("two", 5.0, 5.5, json!(0)),
+                        word("three", 10.0, 10.5, json!(0)),
+                    ]
+                }),
+                vec![
+                    json!({"speaker": 0, "start": 0.0, "end": 5.5, "text": "one two"}),
+                    json!({"speaker": 0, "start": 10.0, "end": 10.5, "text": "three"}),
+                ],
+            ),
+            (
+                "word spacing trimmed and missing speaker omitted",
+                json!({
+                    "words": [
+                        {"word": " hello", "start": 0.0, "end": 0.5},
+                        {"word": "world ", "start": 0.6, "end": 1.0},
+                    ]
+                }),
+                vec![json!({"start": 0.0, "end": 1.0, "text": "hello world"})],
+            ),
+            ("no words field", json!({"text": "hi"}), vec![]),
+            ("empty words", json!({"text": "hi", "words": []}), vec![]),
+        ] {
+            assert_eq!(turns(&body), want, "{case}");
+        }
     }
 }

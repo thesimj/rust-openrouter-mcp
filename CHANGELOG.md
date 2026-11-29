@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+Tool surface for agents. `initialize` plus `tools/list` shrank from 87,949 to
+50,971 bytes (about 22.0k to 12.7k tokens):
+
+- The server instructions now route between tools. Each tool description
+  states its own call rules once, and parameter docs no longer repeat them.
+- The shared `$defs` (provider blocks, media inputs) are shorter. They repeat
+  in every tool that embeds them.
+- Schema bounds replace prose: `top_k` minimum 1, `list_models.limit` 1 to
+  1000, and `reset_usage_stats.confirm` is required.
+
+Descriptions that contradicted the code:
+
+- `generate_video`: without a frame, `aspect_ratio` or `size` is required, also
+  for reference-to-video. `resolution` alone is rejected.
+- `chat_completion` ignores `ImageInput.label`. Only `generate_image` and
+  `describe_image` show it to the model.
+- The voice-cloning sample is capped at 15 MiB and its raw base64 needs no
+  `format`. Chat audio still needs one.
+- `get_generation` lists `transcribe_audio`. `get_result` states that a failed
+  job is not a tool error, and states the 1 hour / 256 task retention.
+- `transcribe_audio` summary `speakers` is a list of ids, not a count.
+- Video reference URLs may be `http` or `https`.
+
+OpenRouter API drift (openapi.json and guides, 2026-11-27):
+
+- `make_decisions` decodes the `refusal` answer type (2026-11-04) and the
+  `noul` answer's `confidence` (2026-11-06). Before, one refusal failed the
+  whole billed response.
+- `list_models` drops the coding and agentic index filters and sorts.
+  Artificial Analysis retired them, and they matched no model. The sort doc
+  lists the current index sorts.
+- `generate_audio`: supported output formats vary by model, and a model
+  without `mp3` (the default) rejects the call. The doc says so and lists `wav`.
+- `generate_image`: the `8K` tier no longer warns "~4K", and `output_format`
+  lists `gif`.
+- `generate_video` `provider` takes routing keys: `order`, `only`, `ignore`
+  (2026-11-04) and `data_collection` (2026-11-13). Video has no ZDR, sorting
+  or fallback. Only Google Veo nests `options` under `parameters`.
+- `list_models.input_modalities` lists `video`. Web search domain filters are
+  not Exa-only.
+
+Internal: comments cut from 3,495 lines to 266 doc lines (wire docs and
+upstream constraints), and tests merged from 466 to 257 functions. Several
+merged tests assert more strictly than the ones they replace.
+
 ## 0.15.0
 
 `transcribe_audio` saves long transcripts to disk (requested after a run of

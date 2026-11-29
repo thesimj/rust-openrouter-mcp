@@ -1,17 +1,3 @@
-//! Music generation over OpenRouter's audio-output chat completions.
-//!
-//! There is no dedicated music endpoint (verified 2026-09-13: `/audio/models`,
-//! `/audio/generations`, `/music/*` all 404 and the OpenAPI spec names none).
-//! Music models such as `google/lyria-3-clip-preview` are chat models whose
-//! `output_modalities` include `audio`; the audio comes back only as an SSE
-//! stream of `delta.audio.data` base64 fragments on `POST /chat/completions`
-//! with `modalities: ["text", "audio"]`. Like text-to-speech this is one call
-//! with no job id, so it mirrors `audio_gen` (no task registry): save the
-//! bytes, write a sidecar manifest, return the paths.
-//!
-//! The container is not declared anywhere in the stream (Lyria returned MP3 in
-//! the live probe), so the saved extension comes from the bytes themselves.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -21,53 +7,33 @@ use crate::openrouter::{
     AudioConfig, ChatRequest, Content, Message, OpenRouterClient, ProviderRouting,
 };
 
-/// Inputs for one music generation (domain struct; the wire body is
-/// [`crate::openrouter::ChatRequest`] with `modalities: ["text", "audio"]`).
 #[derive(Debug, Clone)]
 pub struct MusicGenRequest {
     pub model: String,
-    /// The musical description (genre, mood, tempo, instruments, lyrics...).
     pub prompt: String,
-    /// Requested container (`audio.format`: wav, mp3, flac, opus, pcm16). Sent
-    /// only when set; whether a model honors it is model-specific.
     pub format: Option<String>,
     pub seed: Option<u64>,
-    /// Provider routing and per-provider `options`, already validated. Music is
-    /// a chat call, so it takes the chat routing block.
     pub provider: Option<ProviderRouting>,
 }
 
-/// The saved track plus what the model said about it.
 #[derive(Debug)]
 pub struct MusicSummary {
     pub path: PathBuf,
     pub mime: String,
-    /// The `content` the model streamed alongside the audio - Lyria emits the
-    /// lyrics, or `<instrumental>`.
     pub text: Option<String>,
-    /// The `audio.transcript` fragments, when the model sends them.
     pub transcript: Option<String>,
 }
 
-/// Result of a music job: the saved file, the manifest, the reported cost,
-/// and non-fatal warnings (e.g. a manifest write that failed after the audio
-/// was saved).
 #[derive(Debug)]
 pub struct MusicJobResult {
     pub model: String,
     pub manifest_path: PathBuf,
     pub music: MusicSummary,
-    /// `usage.cost` from the final stream chunk (Lyria reports its flat
-    /// per-clip price here even though `/models` lists it as 0).
     pub cost: Option<f64>,
     pub generation_id: Option<String>,
     pub warnings: Vec<String>,
 }
 
-/// Trim + lowercase a requested format; blank counts as absent, so a literal
-/// `"  "` never reaches the wire; `audio_gen` builds its speech format on it too.
-/// Shared with the
-/// MCP tool so its filename token matches what is sent.
 pub(crate) fn normalize_format(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -78,8 +44,6 @@ fn non_blank(s: String) -> Option<String> {
     (!s.trim().is_empty()).then_some(s)
 }
 
-/// Run a music job: stream the completion, decode the audio, save it with the
-/// extension its bytes call for, and write the sidecar manifest.
 pub async fn run_job(
     client: &OpenRouterClient,
     req: &MusicGenRequest,
@@ -100,7 +64,6 @@ pub async fn run_job(
     };
 
     let result = client.chat_completion_audio(&body).await?;
-    // From here on the provider has answered: every failure keeps the receipt.
     let receipt = crate::billing::Receipt {
         cost: result.cost,
         generation_id: result.generation_id.clone(),
@@ -178,17 +141,8 @@ mod tests {
 
     use super::*;
 
-    /// Base64 of the first bytes Lyria actually returned: an ID3v2.3 header.
     const ID3_B64: &str = "SUQzAwAAAAAvMg==";
-    /// Base64 of a minimal RIFF/WAVE header.
     const WAV_B64: &str = "UklGRiQAAABXQVZF";
-
-    #[test]
-    fn normalize_format_trims_lowercases_and_drops_blank() {
-        assert_eq!(normalize_format(Some(" WAV ")).as_deref(), Some("wav"));
-        assert_eq!(normalize_format(Some("   ")), None);
-        assert_eq!(normalize_format(None), None);
-    }
 
     fn sse(events: &[serde_json::Value]) -> String {
         let mut body = String::from(": OPENROUTER PROCESSING\n\n");
@@ -236,7 +190,6 @@ mod tests {
             .await;
 
         let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        // The caller's extension is a guess; the bytes decide.
         let base = std::env::temp_dir().join("openrouter-mcp-music-test/track.wav");
         let result = run_job(&client, &request(None), &base).await.unwrap();
 
@@ -252,7 +205,6 @@ mod tests {
             std::fs::read(&result.music.path).unwrap(),
             b"ID3\x03\x00\x00\x00\x00/2"
         );
-        // No `audio` block was sent, since no format was requested.
         let sent: serde_json::Value = server.received_requests().await.unwrap()[0]
             .body_json()
             .unwrap();
@@ -269,32 +221,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_job_sends_the_requested_format_and_saves_what_comes_back() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .and(body_partial_json(json!({ "audio": { "format": "wav" } })))
-            .respond_with(ResponseTemplate::new(200).set_body_string(sse(&[
-                json!({"choices":[{"delta":{"audio":{"data":WAV_B64,"transcript":"la"}}}]}),
-                json!({"choices":[{"delta":{"audio":{"transcript":" la"}}}]}),
-            ])))
-            .mount(&server)
-            .await;
+    async fn run_job_sends_the_normalized_format_and_saves_what_comes_back() {
+        let done_with_wav = sse(&[
+            json!({"choices":[{"delta":{"audio":{"data":WAV_B64,"transcript":"la"}}}]}),
+            json!({"choices":[{"delta":{"audio":{"transcript":" la"}}}]}),
+        ]);
+        let cut_with_id3 = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"audio":{"data":ID3_B64}}}]})
+        );
+        for (case, format, stream, sent_audio, mime, ext, transcript, cut) in [
+            (
+                "requested wav",
+                Some(" WAV "),
+                done_with_wav.clone(),
+                Some(json!({"format": "wav"})),
+                "audio/wav",
+                "wav",
+                Some("la la"),
+                false,
+            ),
+            (
+                "blank format is omitted",
+                Some("   "),
+                done_with_wav,
+                None,
+                "audio/wav",
+                "wav",
+                Some("la la"),
+                false,
+            ),
+            (
+                "stream cut before done",
+                None,
+                cut_with_id3,
+                None,
+                "audio/mpeg",
+                "mp3",
+                None,
+                true,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(stream))
+                .mount(&server)
+                .await;
 
-        let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        let base = std::env::temp_dir().join("openrouter-mcp-music-wav/track.mp3");
-        let result = run_job(&client, &request(Some(" WAV ")), &base)
-            .await
-            .unwrap();
-        assert_eq!(result.music.mime, "audio/wav");
-        assert_eq!(result.music.path.extension().unwrap(), "wav");
-        assert_eq!(result.music.text, None);
-        assert_eq!(result.music.transcript.as_deref(), Some("la la"));
-        assert_eq!(result.cost, None);
+            let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
+            let dir = tempfile::tempdir().unwrap();
+            let result = run_job(&client, &request(format), &dir.path().join("track.mp3"))
+                .await
+                .unwrap();
+            let sent: serde_json::Value = server.received_requests().await.unwrap()[0]
+                .body_json()
+                .unwrap();
+            assert_eq!(sent.get("audio"), sent_audio.as_ref(), "{case}");
+            assert_eq!(result.music.mime, mime, "{case}");
+            assert_eq!(result.music.path.extension().unwrap(), ext, "{case}");
+            assert_eq!(result.music.text, None, "{case}");
+            assert_eq!(result.music.transcript.as_deref(), transcript, "{case}");
+            assert_eq!(result.cost, None, "{case}");
+            if cut {
+                assert_eq!(result.warnings.len(), 1, "{case}: {:?}", result.warnings);
+                assert!(
+                    result.warnings[0].contains("[DONE]"),
+                    "{case}: {:?}",
+                    result.warnings
+                );
+            } else {
+                assert!(result.warnings.is_empty(), "{case}: {:?}", result.warnings);
+            }
+        }
     }
 
-    /// A text-only answer (wrong model, or a refusal) is a failure that still
-    /// carries the receipt: the provider answered and may bill for it.
     #[tokio::test]
     async fn run_job_fails_with_the_receipt_when_no_audio_arrives() {
         let server = MockServer::start().await;
@@ -329,32 +330,6 @@ mod tests {
         assert_eq!(receipt.generation_id.as_deref(), Some("gen-text-only"));
         assert_eq!(receipt.cost, Some(0.001));
         assert!(!base.exists(), "nothing is written without audio");
-    }
-
-    /// A body that closes before `[DONE]` still yields the (billed) audio, but
-    /// the result says it may be cut short.
-    #[tokio::test]
-    async fn run_job_warns_when_the_stream_ends_before_done() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
-                "data: {}\n\n",
-                json!({"choices":[{"delta":{"audio":{"data":ID3_B64}}}]})
-            )))
-            .mount(&server)
-            .await;
-
-        let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        let base = std::env::temp_dir().join("openrouter-mcp-music-cut/track.mp3");
-        let result = run_job(&client, &request(None), &base).await.unwrap();
-        assert_eq!(result.music.path.extension().unwrap(), "mp3");
-        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
-        assert!(
-            result.warnings[0].contains("[DONE]"),
-            "{:?}",
-            result.warnings
-        );
     }
 
     #[tokio::test]

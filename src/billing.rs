@@ -1,6 +1,3 @@
-//! Billing survives local decoding and file-delivery failures.
-
-/// An upstream generation response was received; its cost may be unknown.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Receipt {
     pub cost: Option<f64>,
@@ -20,27 +17,20 @@ impl std::fmt::Display for Receipt {
 impl std::error::Error for Receipt {}
 
 impl Receipt {
-    /// Attach this receipt to a post-response failure so the real cause stays
-    /// the headline message and the receipt is the root cause, where
-    /// [`Receipt::from_error`] can still find it. (`anyhow::Context` would make
-    /// the receipt the outermost message instead, prefixing every user-facing
-    /// error with billing text.)
+    /// The cause stays the headline message; the receipt is the root cause, where from_error finds it.
     pub fn attach(self, error: anyhow::Error) -> anyhow::Error {
         anyhow::Error::new(self).context(format!("{error:#}"))
     }
 
-    /// Run a fallible post-response step, attaching this receipt to its error.
     pub fn wrap<T>(self, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
         f().map_err(|e| self.attach(e))
     }
 
-    /// The receipt carried anywhere in an error chain, if any.
     pub fn from_error(error: &anyhow::Error) -> Option<&Receipt> {
         error.downcast_ref::<Receipt>()
     }
 }
 
-/// Aggregate request costs once, independently of the number of saved files.
 #[derive(Debug, Default)]
 pub(crate) struct Totals {
     pub cost: f64,
@@ -52,7 +42,6 @@ impl Totals {
         self.add_cost(receipt.cost);
     }
 
-    /// Add one request's cost: known costs sum, an unreported one is counted.
     pub fn add_cost(&mut self, cost: Option<f64>) {
         match cost {
             Some(cost) => self.cost += cost,

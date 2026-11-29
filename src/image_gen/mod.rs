@@ -1,10 +1,3 @@
-//! Image-generation orchestration over the OpenRouter Images API.
-//!
-//! Text-to-image and image editing (reference images, parallel variants in
-//! `job`), plus the `describe_image` vision path. The returned image format is
-//! whatever the provider sends (sniffed, not assumed) and the dimensions are
-//! decoded from the actual bytes (the requested `image_size` is only a hint).
-
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,28 +12,16 @@ pub(crate) mod job;
 
 pub(crate) use job::{JobSummary, run_job};
 
-/// Default input-image longest-side cap (px). Small enough to keep payloads and
-/// image-token cost bounded, large enough to keep dense text legible.
 const DEFAULT_MAX_DIMENSION: u32 = 1536;
 
-/// Hard ceiling for the input-image longest-side cap (px). OpenRouter documents
-/// no pixel limit of its own, so this is only a payload guard against an
-/// absurd override. Callers may raise the cap up to here.
 const MAX_DIMENSION_CEILING: u32 = 4096;
 
-/// Where an input image's bytes come from. URL inputs are fetched and `base64`/
-/// data-URL inputs are decoded at the tool boundary, so by the time bytes are
-/// needed an input is either a local path or already-decoded inline bytes.
 #[derive(Debug, Clone)]
 pub enum ImageSource {
-    /// A local file path, read lazily in [`prepare_inputs`].
     Path(PathBuf),
-    /// Already-decoded bytes (from a URL fetch or a base64/data-URL argument),
-    /// with a human-readable `name` for prompts/manifest.
     Inline { bytes: Arc<[u8]>, name: String },
 }
 
-/// An image used as input (editing / image-to-image). Order is preserved.
 #[derive(Debug, Clone)]
 pub struct InputImage {
     pub source: ImageSource,
@@ -48,7 +29,6 @@ pub struct InputImage {
 }
 
 impl InputImage {
-    /// An input backed by a local file path.
     pub fn from_path(path: impl Into<PathBuf>, label: Option<String>) -> Self {
         Self {
             source: ImageSource::Path(path.into()),
@@ -56,7 +36,6 @@ impl InputImage {
         }
     }
 
-    /// An input backed by already-decoded bytes (URL fetch / base64 argument).
     pub fn inline(bytes: Vec<u8>, name: impl Into<String>, label: Option<String>) -> Self {
         Self {
             source: ImageSource::Inline {
@@ -67,8 +46,6 @@ impl InputImage {
         }
     }
 
-    /// Short name used to reference this image in the prompt (file name, URL, or
-    /// inline label).
     pub fn display_name(&self) -> String {
         match &self.source {
             ImageSource::Path(p) => p
@@ -79,7 +56,6 @@ impl InputImage {
         }
     }
 
-    /// Source descriptor recorded in the manifest.
     pub fn source_label(&self) -> String {
         match &self.source {
             ImageSource::Path(p) => p.to_string_lossy().into_owned(),
@@ -88,7 +64,6 @@ impl InputImage {
     }
 }
 
-/// Inputs for a single image generation.
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {
     pub model: String,
@@ -96,30 +71,16 @@ pub struct GenerateRequest {
     pub aspect_ratio: Option<String>,
     pub image_size: Option<String>,
     pub seed: Option<u64>,
-    /// Images to edit/condition on (local paths or inline bytes from a URL or
-    /// base64). Empty for plain text-to-image.
     pub images: Vec<InputImage>,
-    /// Longest-side cap (px) for normalized input images.
     pub max_image_dimension: u32,
-    /// "auto" | "low" | "medium" | "high" | "xhigh" | "max". Provider support
-    /// varies.
     pub quality: Option<String>,
-    /// "png" | "jpeg" | "webp" | "svg". Provider support varies.
     pub output_format: Option<String>,
-    /// "auto" | "transparent" | "opaque". Provider support varies.
     pub background: Option<String>,
-    /// 0-100, webp/jpeg only. Provider support varies.
     pub output_compression: Option<u32>,
-    /// Output size as "WIDTHxHEIGHT" pixels or a tier; see
-    /// [`check_size_conflict`] for the combination upstream rejects.
     pub size: Option<String>,
-    /// The `/images` `provider` block (routing subset + passthrough options),
-    /// already validated by the caller; `None` sends nothing.
     pub provider: Option<ImageProvider>,
 }
 
-/// True for the pixel form of `size` ("2048x2048", also "2048X2048"): two
-/// positive integers around an `x`. Tiers ("2K", "512") are not pixel-form.
 fn is_pixel_size(size: &str) -> bool {
     let s = size.trim();
     s.split_once(['x', 'X']).is_some_and(|(w, h)| {
@@ -127,10 +88,6 @@ fn is_pixel_size(size: &str) -> bool {
     })
 }
 
-/// Refuse the request shape OpenRouter answers with 400: a pixel-form `size`
-/// sent alongside `image_size` (wire `resolution`) or `aspect_ratio`. The
-/// caller has already dropped blank values (the tool's blank-means-absent
-/// pass). A tier-form `size` never conflicts.
 pub fn check_size_conflict(
     size: Option<&str>,
     image_size: Option<&str>,
@@ -155,10 +112,6 @@ pub fn check_size_conflict(
     Ok(())
 }
 
-/// Resolve the input-image dimension cap: explicit value, else the
-/// `OPENROUTER_IMAGE_MAX_DIMENSION` env var, else [`DEFAULT_MAX_DIMENSION`]. The
-/// result is clamped to `1..=`[`MAX_DIMENSION_CEILING`], so an argument or env
-/// override can raise the cap above the default but not past the ceiling.
 pub fn resolve_max_dimension(explicit: Option<u32>) -> u32 {
     max_dimension_or_default(
         explicit.or_else(|| crate::settings::env_number("OPENROUTER_IMAGE_MAX_DIMENSION")),
@@ -170,26 +123,16 @@ fn max_dimension_or_default(cap: Option<u32>) -> u32 {
         .clamp(1, MAX_DIMENSION_CEILING)
 }
 
-/// A generated image plus the metadata worth recording.
 #[derive(Debug, Clone)]
 pub struct GeneratedImage {
     pub bytes: Vec<u8>,
-    /// MIME type sniffed from the decoded bytes (e.g. `image/png`), cross-checked
-    /// against the declared `media_type`.
     pub mime: String,
-    /// Pixel `(width, height)`; `None` for an SVG whose size cannot be read.
     pub dimensions: Option<(u32, u32)>,
-    /// Actual USD cost from `usage.cost`, when present.
     pub cost: Option<f64>,
-    /// OpenRouter generation id, recorded in the manifest.
     pub generation_id: Option<String>,
-    /// Non-fatal notes about this generation (e.g. a declared `media_type` that
-    /// disagreed with the actual sniffed bytes).
     pub warnings: Vec<String>,
 }
 
-/// Prepend a labeled reference-image block when any input image has a label, so
-/// the model can ground references by order/name (text-first, before images).
 fn assemble_prompt(prompt: &str, images: &[InputImage]) -> String {
     if images.iter().all(|i| i.label.is_none()) {
         return prompt.to_string();
@@ -203,30 +146,17 @@ fn assemble_prompt(prompt: &str, images: &[InputImage]) -> String {
     format!("{block}\nUser prompt:\n{prompt}")
 }
 
-/// A normalized input image, computed once and reused across all variant
-/// requests and the manifest (avoids re-reading/re-encoding per variant).
 pub(crate) struct PreparedInput {
-    /// `data:<mime>;base64,...` URL sent to the model. JPEG for opaque raster
-    /// input, PNG when the image has transparency or came from an SVG.
     pub data_url: String,
-    /// MIME type the image was re-encoded to, recorded in the manifest.
     pub normalized_mime: &'static str,
     pub original_width: u32,
     pub original_height: u32,
     pub normalized_width: u32,
     pub normalized_height: u32,
-    /// Source MIME when the input arrived as something other than the four raster
-    /// formats (currently only `image/svg+xml`); `None` for raster inputs.
     pub source_mime: Option<&'static str>,
-    /// Non-fatal notes about this input (e.g. an SVG containing unrendered text).
     pub warnings: Vec<String>,
 }
 
-/// Read each input image **once** and produce the data URL plus original /
-/// normalized dimensions. Raster inputs (png/jpeg/webp/gif) are decoded and
-/// downscaled to `max_dim`; SVG inputs are rasterized to PNG at the cap (see
-/// [`image_io::svg_to_png`]), with the SVG's intrinsic viewBox size recorded as
-/// the "original" dimensions.
 pub(crate) fn prepare_inputs(images: &[InputImage], max_dim: u32) -> Result<Vec<PreparedInput>> {
     use crate::resources::{MAX_IMAGE_BYTES, MAX_IMAGE_TOTAL_BYTES, MAX_INPUTS_PER_LIST};
 
@@ -234,8 +164,6 @@ pub(crate) fn prepare_inputs(images: &[InputImage], max_dim: u32) -> Result<Vec<
         images.len() <= MAX_INPUTS_PER_LIST,
         "at most {MAX_INPUTS_PER_LIST} input images are allowed"
     );
-    // Validate and read the complete batch before decoding any image. Borrow
-    // inline buffers and retain each bounded file read for normalization.
     let mut total = 0usize;
     let mut inputs = Vec::with_capacity(images.len());
     for img in images {
@@ -304,9 +232,6 @@ pub(crate) fn prepare_inputs(images: &[InputImage], max_dim: u32) -> Result<Vec<
         .collect()
 }
 
-/// Async boundary for input preparation. Image decoding, resizing, SVG
-/// rasterization, PNG encoding, and local file reads are blocking/CPU-heavy and
-/// must not occupy a Tokio executor worker.
 pub(crate) async fn prepare_inputs_async(
     images: &[InputImage],
     max_dim: u32,
@@ -315,18 +240,12 @@ pub(crate) async fn prepare_inputs_async(
     crate::resources::run_blocking(move || prepare_inputs(&images, max_dim)).await
 }
 
-/// Pre-built inputs for one generation, computed once and shared across
-/// variants: the assembled prompt and the reference images (data URLs), in
-/// the Images API request shape.
 #[derive(Debug)]
 pub(crate) struct GenContent {
     prompt: String,
     input_references: Vec<InputReference>,
 }
 
-/// Canonicalize a provider-declared MIME to the form [`image_io::sniff_mime`]
-/// emits, so a real-world alias (`image/jpg`) doesn't false-positive as a
-/// mismatch against the sniffed `image/jpeg` in [`generate_core`].
 fn canonical_mime(mime: &str) -> String {
     let m = mime.trim().to_ascii_lowercase();
     match m.as_str() {
@@ -336,8 +255,6 @@ fn canonical_mime(mime: &str) -> String {
     }
 }
 
-/// Assemble the prompt (with any labeled-reference preamble) and collect the
-/// prepared input-image data URLs into a [`GenContent`], once per job.
 pub(crate) fn build_gen_content(
     prompt: &str,
     images: &[InputImage],
@@ -356,8 +273,6 @@ pub(crate) fn build_gen_content(
     }
 }
 
-/// Map the tool's `image_size` tier to the Images API `resolution` value: the
-/// half-K tier is spelled `512` upstream; the other tiers pass through as-is.
 fn resolution_for(image_size: &str) -> String {
     match image_size.trim() {
         "0.5K" | "0.5k" | "512" => "512".to_string(),
@@ -365,12 +280,7 @@ fn resolution_for(image_size: &str) -> String {
     }
 }
 
-/// Issue one `POST /api/v1/images` request for the given pre-built `content` and
-/// extract the generated image. Every variant calls it with the same `content`
-/// (including normalized input images), built once; `seed` is passed
-/// separately because it is the only field that varies per variant.
-/// Each call asks for a single image (`n` defaults to 1 upstream); variants fan
-/// out across multiple calls, since most models cap `n` at 1.
+/// One image per request: most models cap `n` at 1, so variants fan out across calls.
 pub(crate) async fn generate_core(
     client: &OpenRouterClient,
     req: &GenerateRequest,
@@ -403,14 +313,6 @@ pub(crate) async fn generate_core(
         .map_err(|error| receipt.attach(error))
 }
 
-/// Decode the first image of an Images API response into a [`GeneratedImage`].
-///
-/// Sniff the raster magic bytes first - they are ground truth, even against a
-/// declared `image/svg+xml`. When the response declared a `media_type` that
-/// disagrees with the sniffed bytes, the sniffed one wins and the mismatch is
-/// recorded as a warning rather than silently saving the file under the wrong
-/// extension. Bytes no raster sniffer recognizes take the declared type (the
-/// only way to recognize SVG text), else PNG.
 fn decode_generated(
     resp: crate::openrouter::ImagesResponse,
     cost: Option<f64>,
@@ -462,29 +364,19 @@ fn decode_generated(
     })
 }
 
-/// Inputs for an image-description (vision) request.
 #[derive(Debug, Clone, Default)]
 pub struct DescribeRequest {
     pub model: String,
-    /// Instruction or question about the image(s).
     pub prompt: String,
     pub images: Vec<InputImage>,
     pub max_image_dimension: u32,
-    /// Reasoning effort passed straight through; `None` keeps the model default.
     pub reasoning_effort: Option<String>,
-    /// Optional system instruction (blank counts as none).
     pub system: Option<String>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
-    /// Provider routing, already validated (chat takes routing fields only).
     pub provider: Option<crate::openrouter::ProviderRouting>,
 }
 
-/// Describe (or answer a question about) one or more images: sends them with an
-/// instruction to a vision-capable model and returns its text. Requires at least
-/// one input image; this is a plain text-output vision call over
-/// `/chat/completions`, distinct from the `/images` generation path - so it is
-/// [`chat_gen::complete`] with the labeled-reference preamble prepended.
 pub async fn describe_image(
     client: &OpenRouterClient,
     req: &DescribeRequest,

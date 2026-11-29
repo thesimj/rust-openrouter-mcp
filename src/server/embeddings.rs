@@ -1,7 +1,3 @@
-//! The retrieval and accounting tools: `embed_text` (`POST /embeddings`),
-//! `rerank_documents` (`POST /rerank`) and `get_generation`
-//! (`GET /generation?id=`), with their argument structs.
-
 use rmcp::{
     ErrorData, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router,
 };
@@ -16,87 +12,58 @@ use crate::server::schema::{de_lenient, de_opt_uint, non_blank, scalarize_nullab
 
 use super::OpenRouterServer;
 
-/// Arguments for the `embed_text` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(transform = scalarize_nullable)]
 pub(crate) struct EmbedTextArgs {
-    /// Embeddings model id, e.g. "openai/text-embedding-3-small". Discover
-    /// them with list_models using output_modalities="embeddings".
+    /// Embeddings model id, e.g. "openai/text-embedding-3-small".
     #[serde(deserialize_with = "crate::server::schema::de_model_id")]
     pub model: String,
-    /// The texts to embed: one or more strings, none blank. One vector comes
-    /// back per text, in the same order.
+    /// Texts to embed, none blank.
     #[schemars(length(min = 1))]
     pub input: Vec<String>,
-    /// Output vector size, for models that support truncation (e.g. 256 for
-    /// openai/text-embedding-3-*). Omit for the model's native size.
+    /// Vector size for models that support truncation; omit for the native size.
     #[serde(default, deserialize_with = "de_opt_uint")]
     pub dimensions: Option<u32>,
-    /// Provider-specific input hint such as "query" or "document" (Cohere,
-    /// Voyage). Omit when the model does not distinguish.
+    /// Input hint such as "query" or "document" (Cohere, Voyage).
     #[serde(default)]
     pub input_type: Option<String>,
-    /// Provider block for this request: routing plus passthrough, as {"order": [slugs],
-    /// "only": [slugs], "ignore": [slugs], "allow_fallbacks": bool,
-    /// "require_parameters": bool, "zdr": bool, "sort":
-    /// "price"|"throughput"|"latency"|"exacto", "sort_partition": "model"|"none",
-    /// "options": {slug: {param: value}}} - per-provider passthrough; only the
-    /// slug that serves the request is forwarded.
+    /// Routing keys and per-provider options.
     #[serde(default, deserialize_with = "de_lenient")]
     pub provider: ProviderRoutingArgs,
 }
 
-/// Arguments for the `rerank_documents` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(transform = scalarize_nullable)]
 pub(crate) struct RerankDocumentsArgs {
-    /// Rerank model id, e.g. "cohere/rerank-v3.5". Discover them with
-    /// list_models using output_modalities="rerank".
+    /// Rerank model id, e.g. "cohere/rerank-v3.5".
     #[serde(deserialize_with = "crate::server::schema::de_model_id")]
     pub model: String,
-    /// The query to rank the documents against.
     pub query: String,
-    /// The candidate documents as plain text: one or more strings, none
-    /// blank. Result `index` values point into this list.
+    /// Plain-text candidates, none blank; result `index` points into this list.
     #[schemars(length(min = 1))]
     pub documents: Vec<String>,
-    /// Return only the best N documents. Omit for every document, ranked.
+    /// Keep only the best N; omit for all.
     #[serde(default, deserialize_with = "de_opt_uint")]
     pub top_n: Option<u32>,
-    /// Provider block for this request: routing plus passthrough, as {"order": [slugs],
-    /// "only": [slugs], "ignore": [slugs], "allow_fallbacks": bool,
-    /// "require_parameters": bool, "zdr": bool, "sort":
-    /// "price"|"throughput"|"latency"|"exacto", "sort_partition": "model"|"none",
-    /// "options": {slug: {param: value}}} - per-provider passthrough; only the
-    /// slug that serves the request is forwarded.
+    /// Routing keys and per-provider options.
     #[serde(default, deserialize_with = "de_lenient")]
     pub provider: ProviderRoutingArgs,
 }
 
-/// Arguments for the `get_generation` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(transform = scalarize_nullable)]
 pub(crate) struct GetGenerationArgs {
-    /// The generation id returned by another tool's result (the
-    /// `generation_id` field, from OpenRouter's X-Generation-Id header).
+    /// The "gen-..." id from a tool result or sidecar manifest.
     pub generation_id: String,
 }
 
 #[tool_router(router = embeddings_router, vis = "pub(crate)")]
 impl OpenRouterServer {
     #[tool(
-        description = "Embed one or more texts with an OpenRouter embeddings model (e.g. \
-        openai/text-embedding-3-small, google/gemini-embedding-001, or a Cohere/Voyage/Qwen \
-        model) and return the float vectors. This is a synchronous call. `input` is a list of \
-        strings (at least one, none blank); one vector comes back per text, in input order. \
-        `dimensions` truncates the vectors on models that support it; `input_type` (\"query\" / \
-        \"document\") is a hint some providers use. `provider` carries routing (order, only, \
-        ignore, allow_fallbacks, require_parameters, zdr, sort) and per-provider `options` keyed \
-        by provider slug. Returns JSON: model, dimensions (vector length), count, \
-        embeddings (array of number arrays), usage {prompt_tokens, total_tokens, cost in USD}, \
-        and generation_id - pass that to get_generation for the full cost record. Discover \
-        embeddings models with list_models using output_modalities=\"embeddings\" - they are \
-        not in the default model list.",
+        description = "Embed texts with an embeddings model; synchronous. Find models: \
+        list_models output_modalities=embeddings. One vector per input text, in input order. \
+        Returns JSON: model, dimensions, count, embeddings, usage {prompt_tokens, \
+        total_tokens, cost in USD}, generation_id.",
         annotations(
             title = "Embed Text",
             read_only_hint = true,
@@ -129,16 +96,10 @@ impl OpenRouterServer {
     }
 
     #[tool(
-        description = "Rerank candidate documents against a query with an OpenRouter rerank \
-        model (e.g. cohere/rerank-v3.5) and return them best-first with a relevance score. \
-        This is a synchronous call. `documents` is a list of plain-text strings (at least one, \
-        none blank); `top_n` keeps only the best N. `provider` carries routing (order, only, \
-        ignore, allow_fallbacks, require_parameters, zdr, sort) and per-provider `options` keyed \
-        by provider slug. Returns JSON: model, results (in the provider's ranked order, \
-        each {index into your documents, relevance_score, text}), usage {cost in USD, \
-        search_units, total_tokens}, and generation_id - pass that to get_generation for the \
-        full cost record. Discover rerank models with list_models using \
-        output_modalities=\"rerank\" - they are not in the default model list.",
+        description = "Rank documents against a query with a rerank model; synchronous. \
+        Find models: list_models output_modalities=rerank. Returns JSON: model, results \
+        best-first (each {index into documents, relevance_score, text}), usage {cost in USD, \
+        search_units, total_tokens}, generation_id.",
         annotations(
             title = "Rerank Documents",
             read_only_hint = true,
@@ -171,18 +132,14 @@ impl OpenRouterServer {
     }
 
     #[tool(
-        description = "Look up the stored record of one request by its generation id \
-        (GET /api/v1/generation?id=). The id (\"gen-...\", from OpenRouter's X-Generation-Id \
-        header) is in the result of chat_completion, describe_image, generate_music, embed_text, \
-        rerank_documents and make_decisions, and in the sidecar manifest generate_image, generate_video and \
-        generate_audio write; this returns what OpenRouter recorded for it as \
-        JSON, verbatim: total_cost (USD actually charged), provider_name, the model, native \
-        token counts (native_tokens_prompt / native_tokens_completion / reasoning / cached), \
-        latency and generation_time in milliseconds, api_type, finish reason, and more. Use \
-        it to close the cost loop when a tool reported usage.cost as null. The record can lag \
-        the request by a few seconds: an unknown or not-yet-indexed id is a 404, reported as \
-        an invalid-params error - retry shortly. This is a lookup, not a generation: it is \
-        counted as a request in get_usage_stats but adds no cost there.",
+        description = "Fetch OpenRouter's stored record for one generation_id, verbatim JSON: \
+        total_cost (USD charged), provider_name, model, native token counts, latency and \
+        generation_time in ms, finish reason. The id is in the result of chat_completion, \
+        describe_image, generate_music, transcribe_audio, embed_text, rerank_documents and \
+        make_decisions, and in the sidecar manifest of generate_image, generate_video and \
+        generate_audio. Use it when a tool reported usage.cost as null. Records lag the \
+        request by a few seconds: an unknown or not-yet-indexed id is an invalid-params \
+        error; retry shortly.",
         annotations(
             title = "Get Generation Record",
             read_only_hint = true,
@@ -219,8 +176,6 @@ impl OpenRouterServer {
                         ),
                         None,
                     )),
-                    // Documented since 2026-10-23: "The management key does not
-                    // have permission for this request".
                     Some(reqwest::StatusCode::FORBIDDEN) => Err(ErrorData::internal_error(
                         format!(
                             "OpenRouter refused to show generation {id:?} (403): the configured \
@@ -253,37 +208,9 @@ mod tests {
         Parameters(serde_json::from_value(v).unwrap())
     }
 
-    /// The documented body - array input, dimensions, input_type and
-    /// `provider.order` - reaches `/embeddings`; the result is the flattened
-    /// envelope and the cost lands in the usage stats as a text generation.
-    /// `/embeddings` takes `ProviderPreferences`, so `options` goes out too.
     #[tokio::test]
-    async fn embed_text_forwards_provider_options() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .and(body_partial_json(json!({
-                "provider": {"options": {"openai": {"user": "u1"}}}
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id": "gen-emb-1",
-                "data": [{"index": 0, "embedding": [0.1]}]
-            })))
-            .mount(&mock)
-            .await;
-
-        server_for(mock.uri())
-            .embed_text(embed_args(json!({
-                "model": "openai/text-embedding-3-small",
-                "input": ["a"],
-                "provider": {"options": {"openai": {"user": "u1"}}}
-            })))
-            .await
-            .expect("provider.options must reach the wire");
-    }
-
-    #[tokio::test]
-    async fn embed_text_forwards_the_body_with_provider_order_and_returns_vectors() {
+    async fn embed_text_forwards_the_body_with_provider_routing_and_returns_vectors_in_input_order()
+    {
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/embeddings"))
@@ -292,7 +219,7 @@ mod tests {
                 "input": ["a", "b"],
                 "dimensions": 2,
                 "input_type": "query",
-                "provider": {"order": ["openai"]}
+                "provider": {"order": ["openai"], "options": {"openai": {"user": "u1"}}}
             })))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -300,8 +227,8 @@ mod tests {
                     .set_body_json(json!({
                         "model": "openai/text-embedding-3-small",
                         "data": [
-                            {"index": 0, "embedding": [0.1, 0.2]},
-                            {"index": 1, "embedding": [0.3, 0.4]}
+                            {"index": 1, "embedding": [0.3, 0.4]},
+                            {"index": 0, "embedding": [0.1, 0.2]}
                         ],
                         "usage": {"prompt_tokens": 2, "total_tokens": 2, "cost": 0.0003}
                     })),
@@ -310,15 +237,13 @@ mod tests {
             .await;
 
         let server = server_for(mock.uri());
-        // Deserialized the way a client sends it, so the nested provider block
-        // goes through the lenient path rather than a hand-built struct.
         let res = server
             .embed_text(embed_args(json!({
                 "model": "openai/text-embedding-3-small",
                 "input": ["a", "b"],
                 "dimensions": "2",
                 "input_type": "query",
-                "provider": {"order": ["openai"]}
+                "provider": {"order": ["openai"], "options": {"openai": {"user": "u1"}}}
             })))
             .await
             .unwrap();
@@ -327,8 +252,10 @@ mod tests {
         assert_eq!(v["dimensions"], 2);
         assert_eq!(v["count"], 2);
         assert_eq!(v["embeddings"], json!([[0.1, 0.2], [0.3, 0.4]]));
-        assert_eq!(v["usage"]["cost"], 0.0003);
-        assert_eq!(v["usage"]["prompt_tokens"], 2);
+        assert_eq!(
+            v["usage"],
+            json!({"prompt_tokens": 2, "total_tokens": 2, "cost": 0.0003})
+        );
         assert_eq!(v["generation_id"], "gen-emb");
 
         let stats = tool_result_json(&server.get_usage_stats().await.unwrap());
@@ -336,8 +263,6 @@ mod tests {
         assert_eq!(stats["actual_cost_usd"], 0.0003);
     }
 
-    /// Exactly one text is sent as a bare string, the shape every provider
-    /// accepts; no provider block is sent when none was given.
     #[tokio::test]
     async fn embed_text_sends_a_single_text_as_a_string_and_omits_provider() {
         let mock = MockServer::start().await;
@@ -357,7 +282,6 @@ mod tests {
         let v = tool_result_json(&res);
         assert_eq!(v["count"], 1);
         assert_eq!(v["dimensions"], 1);
-        // Absent usage is reported as null, not invented.
         assert!(v["usage"]["cost"].is_null());
 
         let sent: serde_json::Value =
@@ -366,42 +290,74 @@ mod tests {
         assert!(sent.get("dimensions").is_none(), "sent: {sent}");
     }
 
-    /// Empty or blank input, and a bad provider block, are invalid params
-    /// caught before any HTTP call; nothing is counted as a request.
     #[tokio::test]
-    async fn embed_text_rejects_bad_input_before_any_call() {
+    async fn embedding_tools_reject_invalid_inputs_before_any_call() {
         let mock = MockServer::start().await;
         let server = server_for(mock.uri());
 
-        let err = server
-            .embed_text(embed_args(json!({"model": "m", "input": []})))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("input"), "got: {}", err.message);
-
-        let err = server
-            .embed_text(embed_args(json!({"model": "m", "input": ["ok", "  "]})))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("blank"), "got: {}", err.message);
-
-        let err = server
-            .embed_text(embed_args(json!({
-                "model": "m", "input": ["ok"], "provider": {"sort": "cheapest"}
-            })))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("sort"), "got: {}", err.message);
+        let cases = [
+            (
+                "empty input",
+                server
+                    .embed_text(embed_args(json!({"model": "m", "input": []})))
+                    .await,
+                "input",
+            ),
+            (
+                "blank input entry",
+                server
+                    .embed_text(embed_args(json!({"model": "m", "input": ["ok", "  "]})))
+                    .await,
+                "input[1] is blank",
+            ),
+            (
+                "unsupported provider sort",
+                server
+                    .embed_text(embed_args(json!({
+                        "model": "m", "input": ["ok"], "provider": {"sort": "cheapest"}
+                    })))
+                    .await,
+                "sort",
+            ),
+            (
+                "empty documents",
+                server
+                    .rerank_documents(rerank_args(
+                        json!({"model": "m", "query": "q", "documents": []}),
+                    ))
+                    .await,
+                "documents",
+            ),
+            (
+                "blank document entry",
+                server
+                    .rerank_documents(rerank_args(
+                        json!({"model": "m", "query": "q", "documents": ["a", " "]}),
+                    ))
+                    .await,
+                "documents[1] is blank",
+            ),
+            (
+                "blank query",
+                server
+                    .rerank_documents(rerank_args(
+                        json!({"model": "m", "query": "  ", "documents": ["a"]}),
+                    ))
+                    .await,
+                "query",
+            ),
+        ];
+        for (case, result, needle) in cases {
+            let err = result.expect_err(case);
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{case}");
+            assert!(err.message.contains(needle), "{case}: {}", err.message);
+        }
 
         assert_eq!(mock.received_requests().await.unwrap().len(), 0);
         let stats = tool_result_json(&server.get_usage_stats().await.unwrap());
         assert_eq!(stats["requests_total"], 0);
     }
 
-    /// An upstream failure is an internal error that counts as a failed request.
     #[tokio::test]
     async fn embed_text_surfaces_upstream_errors_and_counts_the_failure() {
         let mock = MockServer::start().await;
@@ -422,9 +378,6 @@ mod tests {
         assert_eq!(stats["requests_failed"], 1);
     }
 
-    /// The documented body reaches `/rerank`, results come back ordered as the
-    /// provider ranked them with `text` filled from the echo or the input,
-    /// and the cost is recorded.
     #[tokio::test]
     async fn rerank_documents_forwards_the_body_and_returns_ranked_results() {
         let mock = MockServer::start().await;
@@ -443,7 +396,7 @@ mod tests {
                     .set_body_json(json!({
                         "model": "cohere/rerank-v3.5",
                         "results": [
-                            {"index": 1, "relevance_score": 0.98, "document": {"text": "rust lang"}},
+                            {"index": 1, "relevance_score": 0.98, "document": {"text": "rust lang (echoed)"}},
                             {"index": 2, "relevance_score": 0.1}
                         ],
                         "usage": {"cost": 0.002, "search_units": 1, "total_tokens": 9}
@@ -468,7 +421,7 @@ mod tests {
         assert_eq!(
             v["results"],
             json!([
-                {"index": 1, "relevance_score": 0.98, "text": "rust lang"},
+                {"index": 1, "relevance_score": 0.98, "text": "rust lang (echoed)"},
                 {"index": 2, "relevance_score": 0.1, "text": "zig"}
             ])
         );
@@ -483,35 +436,6 @@ mod tests {
         assert_eq!(stats["actual_cost_usd"], 0.002);
     }
 
-    #[tokio::test]
-    async fn rerank_documents_rejects_empty_documents_and_blank_query_before_any_call() {
-        let mock = MockServer::start().await;
-        let server = server_for(mock.uri());
-
-        let err = server
-            .rerank_documents(rerank_args(
-                json!({"model": "m", "query": "q", "documents": []}),
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("documents"), "got: {}", err.message);
-
-        let err = server
-            .rerank_documents(rerank_args(
-                json!({"model": "m", "query": "  ", "documents": ["a"]}),
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("query"), "got: {}", err.message);
-
-        assert_eq!(mock.received_requests().await.unwrap().len(), 0);
-    }
-
-    /// The id travels as the `id` query parameter and `data` comes back
-    /// verbatim. A lookup is counted as a request but never as a generation
-    /// or a cost - the record it returns is the cost of some *other* call.
     #[tokio::test]
     async fn get_generation_sends_the_id_and_returns_the_record_verbatim() {
         let mock = MockServer::start().await;
@@ -550,24 +474,21 @@ mod tests {
         assert_eq!(stats["unknown_cost_count"], 0);
     }
 
-    /// A blank id is rejected locally; an upstream 404 (unknown or not yet
-    /// indexed id) is an invalid-params error naming the id, not an internal
-    /// failure. Other statuses stay internal errors. Both count as requests.
     #[tokio::test]
-    async fn get_generation_maps_404_to_invalid_params_and_rejects_a_blank_id() {
+    async fn get_generation_rejects_a_blank_id_and_explains_upstream_failures() {
         let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/generation"))
-            .and(query_param("id", "gen-missing"))
-            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
-            .mount(&mock)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/generation"))
-            .and(query_param("id", "gen-boom"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
-            .mount(&mock)
-            .await;
+        for (id, status, body) in [
+            ("gen-missing", 404, "not found"),
+            ("gen-locked", 403, "forbidden"),
+            ("gen-boom", 500, "boom"),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/generation"))
+                .and(query_param("id", id))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .mount(&mock)
+                .await;
+        }
         let server = server_for(mock.uri());
         let lookup = |id: &str| {
             server.get_generation(Parameters(GetGenerationArgs {
@@ -584,42 +505,28 @@ mod tests {
         );
         assert_eq!(mock.received_requests().await.unwrap().len(), 0);
 
-        let err = lookup("gen-missing").await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("gen-missing"), "got: {}", err.message);
-        assert!(err.message.contains("404"), "got: {}", err.message);
-
-        let err = lookup("gen-boom").await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::INTERNAL_ERROR);
-        assert!(err.message.contains("500"), "got: {}", err.message);
+        for (id, code, needles) in [
+            (
+                "gen-missing",
+                ErrorCode::INVALID_PARAMS,
+                &["gen-missing", "404"][..],
+            ),
+            (
+                "gen-locked",
+                ErrorCode::INTERNAL_ERROR,
+                &["gen-locked", "OPENROUTER_API_KEY"][..],
+            ),
+            ("gen-boom", ErrorCode::INTERNAL_ERROR, &["500"][..]),
+        ] {
+            let err = lookup(id).await.unwrap_err();
+            assert_eq!(err.code, code, "{id}");
+            for needle in needles {
+                assert!(err.message.contains(needle), "{id}: {}", err.message);
+            }
+        }
 
         let stats = tool_result_json(&server.get_usage_stats().await.unwrap());
-        assert_eq!(stats["requests_total"], 2);
-        assert_eq!(stats["requests_failed"], 2);
-    }
-
-    /// A 403 (documented 2026-10-23 for a key without permission) says which
-    /// key setting to change instead of a bare internal error.
-    #[tokio::test]
-    async fn get_generation_explains_a_403() {
-        let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/generation"))
-            .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
-            .mount(&mock)
-            .await;
-        let err = server_for(mock.uri())
-            .get_generation(Parameters(GetGenerationArgs {
-                generation_id: "gen-locked".to_string(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::INTERNAL_ERROR);
-        assert!(err.message.contains("gen-locked"), "got: {}", err.message);
-        assert!(
-            err.message.contains("OPENROUTER_API_KEY"),
-            "got: {}",
-            err.message
-        );
+        assert_eq!(stats["requests_total"], 3);
+        assert_eq!(stats["requests_failed"], 3);
     }
 }

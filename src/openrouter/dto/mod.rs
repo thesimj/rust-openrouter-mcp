@@ -1,7 +1,3 @@
-//! OpenRouter REST DTOs, split by endpoint family. Re-exported flat so callers
-//! (and the parent `openrouter` module) keep referring to them as
-//! `crate::openrouter::X` regardless of which submodule they live in.
-
 mod chat;
 mod decisions;
 mod embeddings;
@@ -24,8 +20,6 @@ pub(crate) use rerank::*;
 pub(crate) use speech::*;
 pub(crate) use video::*;
 
-/// The readable text of an upstream `error` value: a string as is, an
-/// object's `message`, otherwise the JSON itself.
 pub(crate) fn error_text(error: &serde_json::Value) -> String {
     match error {
         serde_json::Value::String(text) => text.clone(),
@@ -36,9 +30,6 @@ pub(crate) fn error_text(error: &serde_json::Value) -> String {
     }
 }
 
-/// `deserialize_with` helper for a non-`Option` field a provider may send as
-/// an explicit `null`: `#[serde(default)]` alone only covers a missing key,
-/// while `Vec`/`BTreeMap` reject `null` outright. Maps `null` to `T::default()`.
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,

@@ -1,15 +1,9 @@
-//! `POST /api/v1/embeddings`.
-
 use anyhow::Result;
 use reqwest::Method;
 
 use crate::openrouter::{EmbeddingsBody, EmbeddingsResponse, OpenRouterClient};
 
 impl OpenRouterClient {
-    /// `POST /api/v1/embeddings` - synchronous text embeddings. Returns the
-    /// decoded body plus the `X-Generation-Id` header. A 2xx whose body cannot
-    /// be decoded keeps a billing receipt on the error (the provider may have
-    /// charged); an HTTP failure surfaces the upstream error body (bounded to `MAX_ERROR_BODY_CHARS`).
     pub async fn embeddings(
         &self,
         req: &EmbeddingsBody,
@@ -40,9 +34,6 @@ mod tests {
         }
     }
 
-    /// The documented body reaches the wire (single text as a string, plus
-    /// `provider.order`), the vectors come back typed, and the
-    /// `X-Generation-Id` header is kept for the cost lookup.
     #[tokio::test]
     async fn embeddings_sends_the_body_and_returns_vectors_with_generation_id() {
         let server = MockServer::start().await;

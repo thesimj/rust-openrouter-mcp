@@ -8,14 +8,13 @@ use tempfile::TempDir;
 
 fn isolated_command() -> (TempDir, Command) {
     let dir = tempfile::tempdir().unwrap();
-    // Stop dotenv from searching parent directories for a developer's key.
-    std::fs::write(dir.path().join(".env"), "").unwrap();
+    let empty_env_stops_parent_dir_search = dir.path().join(".env");
+    std::fs::write(empty_env_stops_parent_dir_search, "").unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_openrouter-mcp"));
     command
         .env_clear()
         .current_dir(dir.path())
         .stdin(Stdio::null());
-    // Windows may need SystemRoot to locate system components.
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
     }
@@ -71,40 +70,28 @@ fn unsupported_arguments_reject_before_loading_credentials() {
 }
 
 #[test]
-fn mcp_requires_credentials_and_keeps_errors_off_stdout() {
-    // Both launch forms start the server: bare, and the historical `mcp` subcommand.
-    for args in [vec![], vec!["mcp"]] {
-        let (_dir, mut command) = isolated_command();
+fn startup_failures_exit_non_zero_with_errors_only_on_stderr() {
+    for (case, env_file, args, needle) in [
+        ("no arguments", "", vec![], "OPENROUTER_API_KEY"),
+        ("mcp subcommand", "", vec!["mcp"], "OPENROUTER_API_KEY"),
+        (
+            "malformed env file",
+            "BROKEN=\"unterminated\nOPENROUTER_API_KEY=local-test-key\n",
+            vec![],
+            ".env",
+        ),
+    ] {
+        let (dir, mut command) = isolated_command();
+        std::fs::write(dir.path().join(".env"), env_file).unwrap();
         let output = command.args(&args).output().unwrap();
-        assert!(!output.status.success(), "{args:?}: {output:?}");
-        assert_ne!(output.status.code(), Some(2), "{args:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
-        assert!(
-            String::from_utf8(output.stderr)
-                .unwrap()
-                .contains("OPENROUTER_API_KEY"),
-            "{args:?}"
-        );
+        assert!(!output.status.success(), "{case}: {output:?}");
+        assert_ne!(output.status.code(), Some(2), "{case}: {output:?}");
+        assert!(output.stdout.is_empty(), "{case}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(needle), "{case}: {stderr}");
     }
 }
 
-/// A `.env` that exists but cannot be parsed is named on stderr: otherwise
-/// the only symptom is a misleading "OPENROUTER_API_KEY is not set".
-#[test]
-fn a_malformed_env_file_is_reported_on_stderr() {
-    let (dir, mut command) = isolated_command();
-    std::fs::write(
-        dir.path().join(".env"),
-        "BROKEN=\"unterminated\nOPENROUTER_API_KEY=local-test-key\n",
-    )
-    .unwrap();
-    let output = command.output().unwrap();
-    assert!(output.stdout.is_empty(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains(".env"), "{stderr}");
-}
-
-// Reap the process even when a protocol assertion fails or times out.
 struct ServerProcess(Child);
 
 impl Drop for ServerProcess {
@@ -129,7 +116,6 @@ fn exchange(input: &mut ChildStdin, output: &Receiver<String>, request: Value) -
 #[test]
 fn bare_binary_serves_all_tools_and_local_calls_then_exits_on_eof() {
     let (dir, mut command) = isolated_command();
-    // Exercise .env loading with a dummy key. These calls never contact OpenRouter.
     std::fs::write(
         dir.path().join(".env"),
         "OPENROUTER_API_KEY=local-test-key\n",

@@ -1,10 +1,5 @@
-//! Numeric settings read from environment variables.
-
 use std::str::FromStr;
 
-/// The numeric environment variable `name`, or `None` when it is unset or
-/// blank. A value that does not parse is reported on stderr and treated as
-/// unset, so the documented default applies and the operator can see why.
 pub(crate) fn env_number<T: FromStr>(name: &str) -> Option<T> {
     parse_number(name, std::env::var(name).ok().as_deref())
 }

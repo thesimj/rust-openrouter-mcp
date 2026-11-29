@@ -1,31 +1,21 @@
-//! DTOs for `POST /api/v1/rerank`.
-//!
-//! Documents are plain strings here; the `{text, image}` object form is
-//! documented upstream but out of scope (skipped on purpose).
-
 use serde::{Deserialize, Serialize};
 
 use super::provider::ProviderRouting;
 
-/// Request body for `POST /api/v1/rerank`. Unset optionals are omitted.
 #[derive(Debug, Serialize)]
 pub struct RerankBody {
     pub model: String,
     pub query: String,
     pub documents: Vec<String>,
-    /// Return only the best `top_n` documents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_n: Option<u32>,
-    /// Routing plus per-provider `options` (`ProviderPreferences`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderRouting>,
 }
 
-/// Response body: ranked results (best first, as the provider orders them).
 #[derive(Debug, Deserialize)]
 pub struct RerankResponse {
-    /// The generation id (`gen-...`). OpenRouter sends it here and no
-    /// `X-Generation-Id` header on this endpoint (live, 2026-09-25).
+    /// The generation id; /rerank sends no X-Generation-Id header.
     #[serde(default)]
     pub id: Option<String>,
     pub model: Option<String>,
@@ -33,8 +23,6 @@ pub struct RerankResponse {
     pub usage: Option<RerankUsage>,
 }
 
-/// One ranked document. `index` points into the request's `documents`;
-/// `document` is the provider's echo as an object `{text}`, when present.
 #[derive(Debug, Deserialize)]
 pub struct RerankItem {
     pub index: usize,
@@ -49,9 +37,7 @@ pub struct RerankDocument {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RerankUsage {
-    /// USD charge for the request, when OpenRouter reports it inline.
     pub cost: Option<f64>,
-    /// Cohere-style billing unit.
     pub search_units: Option<u64>,
     pub total_tokens: Option<u64>,
 }
@@ -62,8 +48,6 @@ mod tests {
     use crate::openrouter::ProviderRouting;
     use serde_json::json;
 
-    /// Serde lock: `top_n` and `provider` are omitted when unset; documents are
-    /// always sent as an array of strings.
     #[test]
     fn request_matches_the_documented_wire_shape() {
         let minimal = RerankBody {
@@ -90,8 +74,6 @@ mod tests {
         assert_eq!(v["provider"], json!({"order": ["cohere"]}));
     }
 
-    /// `results[].document` is an object `{text}` (or absent), never the bare
-    /// input string; usage carries cost plus provider-specific counters.
     #[test]
     fn response_parses_results_document_objects_and_usage() {
         let r: RerankResponse = serde_json::from_value(json!({

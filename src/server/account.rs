@@ -1,5 +1,3 @@
-//! Account/key info, usage-stats tools, and job-result retrieval (`get_result`).
-
 use rmcp::{
     ErrorData, RoleServer,
     handler::server::wrapper::Parameters,
@@ -13,23 +11,21 @@ use serde::Deserialize;
 use crate::server::result::{
     client_wants_inline_previews, internal_error_from, job_call_result, json_text_result,
 };
-use crate::server::schema::{de_bool, scalarize_nullable};
+use crate::server::schema::{RequireFields, de_bool, scalarize_nullable};
 
 use super::OpenRouterServer;
 
-/// Arguments for the `get_result` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(transform = scalarize_nullable)]
 pub(crate) struct GetResultArgs {
-    /// The task_id returned by generate_image or generate_video.
     pub task_id: String,
 }
 
-/// Arguments for the `reset_usage_stats` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(transform = scalarize_nullable)]
+#[schemars(transform = RequireFields(&["confirm"]))]
 pub(crate) struct ResetUsageStatsArgs {
-    /// Must be true to confirm - this clears all in-memory usage counters.
+    /// Must be true.
     #[serde(default, deserialize_with = "de_bool")]
     pub confirm: bool,
 }
@@ -37,13 +33,12 @@ pub(crate) struct ResetUsageStatsArgs {
 #[tool_router(router = account_router, vis = "pub(crate)")]
 impl OpenRouterServer {
     #[tool(
-        description = "Fetch the status and result of a generation job by task_id (returned \
-        by generate_image or generate_video when a job is still running after its fast-return \
-        window). Returns \
-        status pending|completed|failed; when completed, the same lean result generate_image \
-        or generate_video would have returned (paths, dimensions or resolution, cost, \
-        manifest). Tasks are in-memory per \
-        server process and are lost if the server restarts.",
+        description = "Poll a generate_image or generate_video job by the task_id it \
+        returned. Returns status pending|completed|failed. Completed: the result the \
+        generating tool would have returned (paths, dimensions or resolution, manifest; video \
+        adds cost). Failed: status \"failed\" with an `error`; the lookup itself is not a tool \
+        error. Tasks live in this server process's memory: lost on restart, and a finished \
+        task is dropped after 1 hour or when more than 256 are kept.",
         annotations(
             title = "Get Job Result",
             read_only_hint = true,
@@ -60,8 +55,6 @@ impl OpenRouterServer {
         self.run_get_result(args.task_id, inline_previews).await
     }
 
-    /// Core of `get_result`, parameterized on inline previews like
-    /// [`Self::run_generate`], so tests can call it without a `RequestContext`.
     pub(crate) async fn run_get_result(
         &self,
         task_id: String,
@@ -79,23 +72,15 @@ impl OpenRouterServer {
     }
 
     #[tool(
-        description = "Return basic information about the OpenRouter API key in use \
-        (GET /api/v1/key): label, creator_user_id (the owning user - the closest available \
-        owner identity, not a name/email), credit usage (total and daily/weekly/monthly), \
-        the key's own spending limit and remaining balance in USD (null when the key has no \
-        limit of its own), `budgets` (every budget layer checked for the key: guardrail, \
-        workspace, and key limit, each with scope, limit_usd, spend_usd, remaining_usd, \
-        reset_interval, resets_at) and `effective_budget` (the layer that blocks requests \
-        first; remaining_usd <= 0 means requests are refused until resets_at), byok_usage, the \
-        is_free_tier / is_management_key flags (plus is_provisioning_key, a deprecated \
-        alias of is_management_key), and a deprecated rate_limit (requests per interval; -1 \
-        means unlimited). Also includes a `credits` object (GET /api/v1/credits) with \
-        account-wide totals across ALL of the account's keys: total_credits \
-        (purchased/granted), total_usage (spent), and the derived remaining balance in USD - \
-        note these are account-wide and so usually larger than this key's own `usage`. \
-        OpenRouter serves /credits to management keys only, so with an ordinary key \
-        `credits` holds an `error` instead. This is account/key-level info, not a \
-        per-request cost.",
+        description = "Info on the API key in use (GET /api/v1/key): label, creator_user_id, \
+        usage in USD (total, daily, weekly, monthly), the key's own limit and limit_remaining \
+        (null = no limit of its own), `budgets` (guardrail, workspace and key layers, each \
+        with limit_usd, spend_usd, remaining_usd, resets_at), `effective_budget` (the layer \
+        that blocks first; remaining_usd <= 0 refuses requests until resets_at), byok_usage, \
+        is_free_tier, is_management_key. Plus `credits` (GET /api/v1/credits): account-wide \
+        total_credits, total_usage and remaining across all keys. /credits needs a management \
+        key; with an ordinary key `credits` holds an `error`. Per-request cost: \
+        get_generation.",
         annotations(
             title = "Get Account Info",
             read_only_hint = true,
@@ -104,9 +89,6 @@ impl OpenRouterServer {
         )
     )]
     async fn get_account(&self) -> Result<CallToolResult, ErrorData> {
-        // Key info is the core payload; credits is account-wide and best-effort
-        // (e.g. some keys can't read it), so fetch both at once but only fail the
-        // tool if /key fails. Both calls are independent, so run them concurrently.
         let (key_res, credits_res) =
             tokio::join!(self.client.get_key_info(), self.client.get_credits());
         let info = key_res.map_err(|e| internal_error_from(&e))?;
@@ -117,7 +99,6 @@ impl OpenRouterServer {
             let credits = match credits_res {
                 Ok(c) => serde_json::to_value(c)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
-                // Surface the failure inline rather than dropping the whole tool.
                 Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
             };
             map.insert("credits".to_string(), credits);
@@ -127,18 +108,14 @@ impl OpenRouterServer {
     }
 
     #[tool(
-        description = "Return in-memory usage statistics for this server process: version (the \
-        server build version), started_at, \
-        uptime_seconds, requests_total, requests_failed, image_generations, images_generated, \
-        video_generations, videos_generated, audio_generations, audio_files (generate_audio \
-        and generate_music), \
-        text_generations (successful describe_image, chat_completion, transcribe_audio, \
-        embed_text, rerank_documents, and make_decisions calls - a failed one counts in \
-        requests_total and requests_failed but not here, while the other *_generations count \
-        attempts; get_generation lookups \
-        count only toward requests_total), \
-        actual_cost_usd (summed from usage.cost), \
-        unknown_cost_count, and a by_model breakdown. Counters reset when the server restarts.",
+        description = "Usage counters for this server process, in memory (reset on restart): \
+        version, started_at, uptime_seconds, requests_total, requests_failed, image, video and \
+        audio generation and file counts, text_generations, actual_cost_usd (sum of reported \
+        usage.cost), unknown_cost_count (calls with no reported cost), by_model. \
+        text_generations counts only successful describe_image, chat_completion, \
+        transcribe_audio, embed_text, rerank_documents and make_decisions calls; the media \
+        *_generations count attempts; get_generation lookups count only in requests_total. \
+        Key credits and budgets: get_account.",
         annotations(
             title = "Get Usage Stats",
             read_only_hint = true,
@@ -151,8 +128,8 @@ impl OpenRouterServer {
     }
 
     #[tool(
-        description = "Reset all in-memory usage statistics to zero (and restart the uptime \
-        clock). Destructive: requires confirm=true, otherwise it fails without changing anything.",
+        description = "Zero this process's usage stats and restart the uptime clock. Requires \
+        confirm=true.",
         annotations(
             title = "Reset Usage Stats",
             read_only_hint = false,
@@ -199,7 +176,6 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("confirm=true"));
 
-        // get_usage_stats works and starts at zero.
         let res = server.get_usage_stats().await.unwrap();
         let v = tool_result_json(&res);
         assert_eq!(v["requests_total"], 0);
@@ -247,16 +223,13 @@ mod tests {
         assert_eq!(v["creator_user_id"], "user_42");
         assert_eq!(v["usage"], 1.5);
         assert!(v["limit"].is_null());
-        // Account-wide credits are merged in, with a derived remaining balance.
         assert_eq!(v["credits"]["total_credits"], 130.0);
         assert_eq!(v["credits"]["total_usage"], 110.04);
         assert_eq!(v["credits"]["remaining"], 130.0 - 110.04);
     }
 
-    /// A spent workspace budget blocks the key while its own `limit` is null,
-    /// so the tool must show the blocking layer, not just the key limit.
     #[tokio::test]
-    async fn get_account_shows_the_budget_that_blocks_first() {
+    async fn get_account_shows_the_blocking_budget_and_tolerates_a_credits_failure() {
         let mock = MockServer::start().await;
         let workspace_budget = json!({
             "scope": "workspace", "guardrail_id": null, "budget_id": "b1",
@@ -282,38 +255,14 @@ mod tests {
 
         let res = server_for(mock.uri()).get_account().await.unwrap();
         let v = tool_result_json(&res);
+        assert_eq!(v["label"], "sk-or-v1-x");
         assert!(v["limit"].is_null());
         assert_eq!(v["effective_budget"]["scope"], "workspace");
         assert_eq!(v["effective_budget"]["remaining_usd"], 0.0);
         assert_eq!(v["budgets"][0]["resets_at"], "2026-11-01T00:00:00.000Z");
-    }
-
-    /// /key succeeds but /credits is unavailable: the tool still returns the key
-    /// info and surfaces the credits failure inline instead of failing outright.
-    #[tokio::test]
-    async fn get_account_tolerates_credits_failure() {
-        let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/key"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": { "label": "sk-or-v1-x" }
-            })))
-            .mount(&mock)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/credits"))
-            .respond_with(ResponseTemplate::new(403))
-            .mount(&mock)
-            .await;
-
-        let server = server_for(mock.uri());
-        let res = server.get_account().await.unwrap();
-        let v = tool_result_json(&res);
-        assert_eq!(v["label"], "sk-or-v1-x");
         assert!(v["credits"]["error"].is_string());
     }
 
-    /// Both the fatal /key error and the inline /credits error keep their cause.
     #[tokio::test]
     async fn get_account_reports_the_cause_of_a_decode_failure() {
         let mock = MockServer::start().await;
@@ -340,7 +289,6 @@ mod tests {
         assert!(credits_error.contains("expected"), "got: {credits_error}");
     }
 
-    /// Stringified booleans/floats are also accepted for the other tools.
     #[test]
     fn other_tools_accept_stringified_scalars() {
         let lm: ListModelsArgs = serde_json::from_value(json!({ "all": "true" })).unwrap();

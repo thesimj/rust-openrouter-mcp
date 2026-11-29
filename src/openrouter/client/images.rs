@@ -1,19 +1,9 @@
-//! `POST /api/v1/images` - OpenRouter's dedicated image-generation endpoint.
-//!
-//! This is separate from `/chat/completions`: image-only models (e.g. the OpenAI
-//! GPT Image family) are reachable *only* here, and every other image model is
-//! served here too, so all generation goes through this endpoint.
-
 use anyhow::Result;
 use reqwest::Method;
 
 use crate::openrouter::{ImagesRequest, ImagesResponse, OpenRouterClient};
 
 impl OpenRouterClient {
-    /// `POST /api/v1/images` - generate image(s) from a prompt (and optional
-    /// reference images). Returns the parsed response plus the `X-Generation-Id`
-    /// response header when present. On a non-2xx status the upstream error body
-    /// is surfaced (bounded to `MAX_ERROR_BODY_CHARS`) (OpenRouter wraps provider errors there).
     pub async fn generate_images(
         &self,
         req: &ImagesRequest<'_>,

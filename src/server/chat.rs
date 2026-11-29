@@ -1,8 +1,3 @@
-//! The `chat_completion` text tool, its argument struct, the conversions from
-//! tool arguments to the chat wire controls (`response_format`, `plugins`,
-//! `web_search_options`, `reasoning`), the per-kind input-modality gate, and
-//! the result/failure tail `describe_image` shares.
-
 use std::collections::BTreeMap;
 
 use rmcp::{
@@ -31,168 +26,123 @@ use super::media::{
     check_video_input, resolve_audio_inputs, resolve_file_inputs, resolve_video_inputs,
 };
 
-/// Accepted `pdf_engine` values (the file-parser plugin's `pdf.engine`).
 const PDF_ENGINES: [&str; 3] = ["mistral-ocr", "cloudflare-ai", "native"];
 
-/// Arguments for the `chat_completion` tool.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[schemars(transform = scalarize_nullable)]
 #[schemars(transform = RequireFields(&["prompt"]))]
 pub(crate) struct ChatCompletionArgs {
-    /// Chat/text model id, e.g. "openai/gpt-5.4" or "anthropic/claude-sonnet-4.6".
-    /// Discover ids with list_models.
+    /// Chat model id, e.g. "openai/gpt-5.4".
     #[serde(deserialize_with = "crate::server::schema::de_model_id")]
     pub model: String,
-    /// REQUIRED: the user message / prompt text to send to the model.
+    /// The user message.
     #[serde(default)]
     pub prompt: Option<String>,
-    /// Optional system instruction prepended as a system message.
+    /// System message.
     #[serde(default)]
     pub system: Option<String>,
-    /// Optional input images for a vision-capable model (image-in / text-out).
-    /// Each takes exactly one of: path (local file), url (http/https, fetched),
-    /// or base64 (a data: URL or raw base64). Best-effort gated on the model's
-    /// declared input modalities: the call is rejected only when the catalog
-    /// reports the model does NOT accept image input; if its capabilities can't
-    /// be determined the request is sent anyway. Omit for a plain text prompt.
     #[serde(default)]
     pub images: Vec<ImageInput>,
-    /// Longest-side cap (px) for input images before sending (default 1536,
-    /// max 4096). Ignored when no images are provided.
+    /// Longest-side cap in px for input images (default 1536).
     #[serde(default, deserialize_with = "de_opt_uint")]
     #[schemars(range(max = 4096))]
     pub max_image_dimension: Option<u32>,
-    /// Optional documents (PDF etc.) for a model with file input. Each takes
-    /// exactly one of path / url (fetched) / base64 (needs `filename`); sent
-    /// as `file` parts (data URL, 20 MiB each). Pair with `pdf_engine` to
-    /// choose the parser. Gated like `images` on the model's input_modalities
-    /// ("file").
+    /// Documents such as PDFs (20 MiB each); see pdf_engine.
     #[serde(default)]
     pub files: Vec<FileInput>,
-    /// Optional audio clips for a model with audio input. Each takes exactly
-    /// one of path / base64 (+ `format` unless inferable); sent as
-    /// `input_audio` parts (25 MiB each). Gated on input_modalities ("audio").
+    /// Audio clips (25 MiB each).
     #[serde(default)]
     pub audio: Vec<AudioInput>,
-    /// Optional videos for a model with video input. Each takes exactly one of
-    /// url (passed through for the provider to fetch) / path / base64 (data
-    /// URL, 20 MiB each), plus an optional `processing` hint; sent as
-    /// `video_url` parts. Gated on input_modalities ("video").
     #[serde(default)]
     pub videos: Vec<VideoInput>,
-    /// Optional sampling temperature.
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub temperature: Option<f64>,
-    /// Optional maximum number of tokens to generate.
     #[serde(default, deserialize_with = "de_opt_uint")]
     pub max_tokens: Option<u64>,
-    /// Seed for reproducible-ish sampling (provider support varies).
+    /// Provider support varies.
     #[serde(default, deserialize_with = "de_opt_uint")]
     pub seed: Option<u64>,
-    /// Nucleus sampling cutoff (0-1].
+    /// Nucleus sampling cutoff, (0, 1].
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub top_p: Option<f64>,
-    /// Top-k sampling cutoff (>= 1; not supported by every provider).
+    /// Provider support varies.
     #[serde(default, deserialize_with = "de_opt_uint")]
+    #[schemars(range(min = 1))]
     pub top_k: Option<u32>,
-    /// Stop sequences: generation halts when any of them appears (up to 4).
+    /// Up to 4 stop sequences.
     #[serde(default)]
     pub stop: Vec<String>,
-    /// Frequency penalty (-2 to 2): penalize tokens by how often they appeared.
+    /// -2 to 2.
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub frequency_penalty: Option<f64>,
-    /// Presence penalty (-2 to 2): penalize tokens that appeared at all.
+    /// -2 to 2.
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub presence_penalty: Option<f64>,
-    /// Response verbosity: "low", "medium", "high", "xhigh" or "max" (models
-    /// that support it).
+    /// "low", "medium", "high", "xhigh" or "max" (model support varies).
     #[serde(default)]
     pub verbosity: Option<String>,
-    /// true = ask for a JSON object reply (`response_format: {"type":
-    /// "json_object"}`). Mutually exclusive with `json_schema`. The prompt
-    /// should still say "reply in JSON".
+    /// true = reply as a JSON object; the prompt should still ask for JSON.
     #[serde(default, deserialize_with = "de_opt_bool")]
     pub json_mode: Option<bool>,
-    /// A JSON Schema object the reply must conform to (structured outputs):
-    /// sent as `response_format: {"type": "json_schema", "json_schema": {"name",
-    /// "strict": true, "schema"}}`. The schema's top-level "title" becomes the
-    /// name, with characters outside A-Z, a-z, 0-9, `_` and `-` turned into `_`
-    /// and cut to 64 (default "response"). Mutually exclusive with `json_mode`. Check
-    /// `supported_parameters` for "structured_outputs" / "response_format".
+    /// JSON Schema the reply must match (strict); a top-level "title" names it.
+    /// Check supported_parameters for "structured_outputs".
     #[serde(default, deserialize_with = "de_lenient")]
     pub json_schema: BTreeMap<String, serde_json::Value>,
-    /// Web search: set `enabled: true` (or any other field) to attach the
-    /// OpenRouter web plugin; `search_context_size` sets `web_search_options`.
-    /// Results come back as `annotations` (url_citation) in the tool result.
+    /// OpenRouter web search plugin.
     #[serde(default, deserialize_with = "de_lenient")]
     pub web_search: WebSearchArgs,
-    /// PDF parsing engine for file inputs: "mistral-ocr" (OCR, paid per page),
-    /// "cloudflare-ai" (free, text-based PDFs), or "native" (the model's own
-    /// file input). Attaches the file-parser plugin.
+    /// PDF parser for files: "mistral-ocr" (OCR, paid per page), "cloudflare-ai"
+    /// (free, text PDFs) or "native" (the model's own file input).
     #[serde(default)]
     pub pdf_engine: Option<String>,
-    /// Optional reasoning effort: "max", "xhigh", "high", "medium", "low",
-    /// "minimal" or "none". Omit to keep the model's own default. Accepted
-    /// values differ per model - check `reasoning.supported_efforts` from
-    /// list_models/describe_model. Reasoning tokens bill as output tokens, so
-    /// lower effort is cheaper and faster. Not together with reasoning_max_tokens.
+    /// "max", "xhigh", "high", "medium", "low", "minimal" or "none"; omit for the
+    /// model default. Accepted values vary (reasoning.supported_efforts in
+    /// describe_model). Reasoning bills as output tokens.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
-    /// Reasoning token budget (`reasoning.max_tokens`), for models that take a
-    /// budget instead of an effort. Not together with reasoning_effort.
+    /// Reasoning token budget, for models that take one instead of an effort.
     #[serde(default, deserialize_with = "de_opt_uint")]
     pub reasoning_max_tokens: Option<u64>,
-    /// true = the model reasons but the reasoning text is left out of the
-    /// response (`reasoning.exclude`).
+    /// true = reason, but leave the reasoning text out of the result.
     #[serde(default, deserialize_with = "de_opt_bool")]
     pub reasoning_exclude: Option<bool>,
-    /// Provider block for this request: routing plus per-provider passthrough,
-    /// as {"order": [...], "only": [...], "ignore": [...], "allow_fallbacks",
-    /// "require_parameters", "zdr", "sort", "sort_partition", "options":
-    /// {slug: {param: value}}} (see describe_model's
-    /// allowed_passthrough_parameters for what each provider accepts).
+    /// Routing keys and per-provider options.
     #[serde(default, deserialize_with = "de_lenient")]
     pub provider: ProviderRoutingArgs,
 }
 
-/// The `web_search` block: controls for the OpenRouter web plugin
-/// (`plugins: [{"id": "web", ...}]`) plus `web_search_options`.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[schemars(transform = scalarize_nullable)]
 pub(crate) struct WebSearchArgs {
-    /// true = attach the web plugin with its defaults. Setting any other field
-    /// also attaches it; false with other fields set is an error.
+    /// true = attach with defaults. Any other field also attaches it; false with
+    /// other fields set is an error.
     #[serde(default, deserialize_with = "de_opt_bool")]
     pub enabled: Option<bool>,
-    /// Search engine: "native" (the provider's own built-in search), "exa",
-    /// "firecrawl", "parallel" or "perplexity". Omit to let OpenRouter pick
-    /// (native when the model has one, else exa).
+    /// "native", "exa", "firecrawl", "parallel" or "perplexity"; default native
+    /// when the model has one, else exa.
     #[serde(default)]
     pub engine: Option<String>,
-    /// Plugin mode, passed through as documented by OpenRouter (e.g. "auto").
+    /// Plugin mode, e.g. "auto".
     #[serde(default)]
     pub mode: Option<String>,
-    /// Maximum number of search results to feed the model (default 5 upstream).
+    /// Results fed to the model (upstream default 5).
     #[serde(default, deserialize_with = "de_opt_uint")]
     pub max_results: Option<u32>,
-    /// Custom prompt that introduces the search results to the model.
+    /// Text that introduces the results to the model.
     #[serde(default)]
     pub search_prompt: Option<String>,
-    /// Only search these domains (exa engine).
+    /// Only these domains; wildcards like "*.substack.com" work.
     #[serde(default)]
     pub include_domains: Vec<String>,
-    /// Never search these domains (exa engine).
+    /// Never these domains. Only Exa accepts both lists at once.
     #[serde(default)]
     pub exclude_domains: Vec<String>,
-    /// "low", "medium" or "high": how much search context the model gets
-    /// (`web_search_options.search_context_size`; affects price).
+    /// "low", "medium" or "high"; affects price.
     #[serde(default)]
     pub search_context_size: Option<String>,
 }
 
 impl WebSearchArgs {
-    /// The web plugin entry and `web_search_options` this block asks for;
-    /// `(None, None)` when nothing is set.
     pub(crate) fn into_wire(self) -> Result<(Option<Plugin>, Option<WebSearchOptions>), ErrorData> {
         let engine = non_blank(self.engine);
         let mode = non_blank(self.mode);
@@ -234,9 +184,6 @@ impl WebSearchArgs {
     }
 }
 
-/// `json_mode` / `json_schema` -> `response_format`. A non-empty schema wins
-/// its name from a top-level "title" (else "response") and is always strict;
-/// asking for both is a contradiction and is rejected.
 pub(crate) fn response_format(
     json_mode: Option<bool>,
     json_schema: BTreeMap<String, serde_json::Value>,
@@ -268,12 +215,9 @@ pub(crate) fn response_format(
     }))
 }
 
-/// Longest `response_format.json_schema.name` OpenRouter accepts.
 const MAX_SCHEMA_NAME_CHARS: usize = 64;
 
-/// A schema title made into a valid `json_schema.name`: OpenRouter allows only
-/// `[A-Za-z0-9_-]`, up to [`MAX_SCHEMA_NAME_CHARS`], so other characters
-/// become `_` and the rest is cut. Empty when the title is blank.
+/// OpenRouter accepts only `[A-Za-z0-9_-]{1,64}` as `json_schema.name`.
 fn schema_name(title: &str) -> String {
     title
         .trim()
@@ -289,7 +233,6 @@ fn schema_name(title: &str) -> String {
         .collect()
 }
 
-/// `pdf_engine` -> the file-parser plugin entry; `None` when unset.
 pub(crate) fn file_parser_plugin(pdf_engine: Option<String>) -> Result<Option<Plugin>, ErrorData> {
     let Some(engine) = non_blank(pdf_engine).map(|e| e.to_ascii_lowercase()) else {
         return Ok(None);
@@ -308,9 +251,7 @@ pub(crate) fn file_parser_plugin(pdf_engine: Option<String>) -> Result<Option<Pl
     }))
 }
 
-/// `reasoning.effort` and `reasoning.max_tokens` are two ways to say the same
-/// thing; OpenRouter documents them as exclusive, so reject both up front.
-/// `effort` is already normalized (blank means unset).
+/// OpenRouter documents `reasoning.effort` and `reasoning.max_tokens` as mutually exclusive.
 fn check_reasoning(effort: Option<&str>, max_tokens: Option<u64>) -> Result<(), ErrorData> {
     if effort.is_some() && max_tokens.is_some() {
         return Err(ErrorData::invalid_params(
@@ -321,9 +262,6 @@ fn check_reasoning(effort: Option<&str>, max_tokens: Option<u64>) -> Result<(), 
     Ok(())
 }
 
-/// The typed view of one response annotation for the tool result: a
-/// `url_citation` is flattened to its documented fields, anything else is
-/// passed through raw.
 fn typed_annotation(raw: &serde_json::Value) -> serde_json::Value {
     if raw["type"] != "url_citation" {
         return raw.clone();
@@ -338,13 +276,6 @@ fn typed_annotation(raw: &serde_json::Value) -> serde_json::Value {
     out
 }
 
-/// The second content block a chat-family tool returns, as pretty JSON:
-/// the generation id (what `get_generation` takes), plus - when present -
-/// the reasoning text, the typed annotations (web-search citations), the
-/// finish_reason ("length" = truncated, a filter name, or plain "stop"), with
-/// the token counts riding along. `None` only when the response carried none of those,
-/// so a result from an upstream that sends no id stays the single text block
-/// it always was.
 fn result_meta(result: &chat_gen::ChatResult) -> Option<String> {
     let reasoning = result
         .reasoning
@@ -393,37 +324,17 @@ fn result_meta(result: &chat_gen::ChatResult) -> Option<String> {
 #[tool_router(router = chat_router, vis = "pub(crate)")]
 impl OpenRouterServer {
     #[tool(
-        description = "Send a prompt to any OpenRouter chat/text model and return the model's text \
-        reply (text out). This call waits for the provider response. Useful \
-        to route a sub-task to a DIFFERENT model than the host - e.g. ask a cheaper or specialized \
-        model on OpenRouter. Provide `model` (a chat model id; discover with list_models) and \
-        `prompt` (the user message); a missing prompt fails with a message naming it. \
-        `system` (an optional system instruction), `temperature`, `max_tokens`, `seed`, `top_p`, \
-        `top_k`, `stop`, `frequency_penalty`, `presence_penalty` and `verbosity` are optional \
-        sampling controls passed straight through. Structured output: `json_mode: true` asks for \
-        a JSON object; `json_schema` (a JSON Schema object) enforces that schema with strict \
-        mode - not both. Web search: `web_search` ({\"enabled\": true} or engine/max_results/\
-        search_prompt/include_domains/exclude_domains/search_context_size) attaches the \
-        OpenRouter web plugin; citations come back as `annotations`. `pdf_engine` (mistral-ocr, \
-        cloudflare-ai, native) attaches the file-parser plugin for PDF inputs. Reasoning: \
-        `reasoning_effort` OR `reasoning_max_tokens` (not both), plus `reasoning_exclude` to \
-        keep the reasoning text out of the reply. `provider` takes routing fields (order, only, \
-        ignore, allow_fallbacks, require_parameters, zdr, sort) and per-provider `options` \
-        keyed by provider slug. Multimodal input: `images` (path/url/base64) \
-        for a VISION-capable model, `files` (PDF and other documents; path/url/base64 + \
-        filename; use `pdf_engine` to pick the parser), `audio` (path/base64 + format) and \
-        `videos` (url passed through, or path/base64 as a data URL). Parts are sent in the \
-        order text, images, files, audio, videos. Each kind is gated on the model's declared \
-        input_modalities: the call is rejected only when the catalog says the model does NOT \
-        accept that kind (find models with list_models input_modalities=image|file|audio|\
-        video); unknown capabilities are let through. Returns the assistant's text as the \
-        first content block, then a second JSON block with the generation_id (pass it to \
-        get_generation for the recorded cost) plus, when the response carries them, \
-        reasoning, annotations (url_citation: url, title, content, start_index, \
-        end_index), the finish_reason (e.g. \"length\" = truncated), and \
-        the prompt/completion token counts. Not \
-        exposed on purpose: tools/tool_choice, logit_bias, logprobs, prediction, fallback \
-        models, min_p/top_a/repetition_penalty.",
+        description = "Send one prompt to any OpenRouter chat model and return its text reply \
+        (synchronous). Use it to hand a sub-task to a different model than the host. Find \
+        models: list_models; for media input add input_modalities=image|file|audio|video. \
+        Requires model and prompt. Not together: json_mode and json_schema; reasoning_effort \
+        and reasoning_max_tokens. Media inputs (images, files, audio, videos; up to 16 per \
+        list) follow the prompt in that order. Each kind is rejected only when the catalog says \
+        the model does not accept it; unknown capabilities pass. Decisions models (TypeSafe \
+        Jev) cannot be used here; use make_decisions. Returns the reply text, then a JSON \
+        block with generation_id and, when present, reasoning, annotations (web citations: \
+        url, title, content, start_index, end_index), finish_reason (\"length\" = truncated) \
+        and prompt/completion token counts.",
         annotations(
             title = "Chat Completion",
             read_only_hint = true,
@@ -443,8 +354,6 @@ impl OpenRouterServer {
             args.prompt,
         )?;
 
-        // Argument-level contradictions and vocabulary, all before any network.
-        // A blank effort is "unset" everywhere below (the repo-wide rule).
         let reasoning_effort = non_blank(args.reasoning_effort);
         check_reasoning(reasoning_effort.as_deref(), args.reasoning_max_tokens)?;
         let response_format = response_format(args.json_mode, args.json_schema)?;
@@ -453,11 +362,6 @@ impl OpenRouterServer {
         let plugins: Vec<Plugin> = web_plugin.into_iter().chain(pdf_plugin).collect();
         let provider = args.provider.into_routing()?;
 
-        // Every input's shape and count first (cheap, no fetch), so a
-        // malformed entry reports the accurate "exactly one of ..." error
-        // rather than being masked by the capability gate. Then one catalog
-        // lookup gates each present kind before any network-bound resolution.
-        // Text-only calls skip the lookup.
         check_inputs(InputKind::Image, &args.images, check_image_input)?;
         check_inputs(InputKind::File, &args.files, check_file_input)?;
         check_inputs(InputKind::Audio, &args.audio, check_audio_input)?;
@@ -481,7 +385,6 @@ impl OpenRouterServer {
         let files = resolve_file_inputs(args.files).await?;
         let audio = resolve_audio_inputs(args.audio).await?;
         let videos = resolve_video_inputs(args.videos).await?;
-        // The dimension cap only matters when there are images to normalize.
         let max_dim = if images.is_empty() {
             0
         } else {
@@ -535,9 +438,6 @@ impl OpenRouterServer {
             })
     }
 
-    /// The shared tail of `chat_completion` and `describe_image`: the text,
-    /// then the metadata block (generation id, reasoning, citations,
-    /// truncation) when there is one. An empty reply is already a failure.
     pub(crate) async fn finish_chat_call(
         &self,
         model: &str,
@@ -557,16 +457,6 @@ impl OpenRouterServer {
         .await
     }
 
-    /// The model's input modalities (e.g. `["text", "image"]`), looked up via
-    /// list_models and cached (after the first call completes; a burst of
-    /// concurrent first-time calls for the same model may each fetch). Empty
-    /// means unknown.
-    ///
-    /// This is deliberately fail-open: the lookup is a fuzzy catalog search, so
-    /// if it errors (network blip, an id the search doesn't surface, a routing-
-    /// suffixed id like `:nitro`/`:floor`) or reports no modality metadata, the
-    /// answer is "unknown" and the actual `/chat/completions` call remains the
-    /// authority on compatibility.
     async fn input_modalities(&self, model: &str) -> Vec<String> {
         if let Some(cached) = self.model_caps.lock().await.get(model).cloned() {
             return cached;
@@ -576,9 +466,6 @@ impl OpenRouterServer {
             .model_input_modalities(model)
             .await
             .unwrap_or_default();
-        // Cache only a definite answer; an empty list means "unknown"
-        // (missing/lagging catalog metadata) and must not be pinned for the
-        // process lifetime.
         if !modalities.is_empty() {
             self.model_caps
                 .lock()
@@ -589,8 +476,6 @@ impl OpenRouterServer {
     }
 }
 
-/// Every entry of one input list, checked locally: the count cap, then each
-/// entry's shape.
 fn check_inputs<T>(
     kind: InputKind,
     inputs: &[T],
@@ -600,9 +485,6 @@ fn check_inputs<T>(
     inputs.iter().try_for_each(check)
 }
 
-/// Reject `kind` input only when the catalog *positively* reports input
-/// modalities that don't include it - the common, clear case (e.g. an image
-/// sent to a text-only model). Unknown (empty) modalities let the call through.
 fn check_modality(model: &str, modalities: &[String], kind: InputKind) -> Result<(), ErrorData> {
     let noun = kind.noun();
     if !modalities.is_empty() && !modalities.iter().any(|m| m == noun) {
@@ -618,9 +500,7 @@ fn check_modality(model: &str, modalities: &[String], kind: InputKind) -> Result
     Ok(())
 }
 
-/// OpenRouter's 400 for a decisions model (TypeSafe Jev) names it as such;
-/// those models live on /api/alpha/decisions, which `make_decisions` reaches.
-/// A phrase check on that 400 body is enough: no other upstream error uses it.
+/// OpenRouter's 400 for a decisions model on /chat/completions says "decisions model".
 fn is_decisions_model_rejection(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::openrouter::HttpFailure>()
@@ -640,7 +520,6 @@ mod tests {
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// The minimal valid call; tests override what they exercise.
     fn args(model: &str, prompt: &str) -> ChatCompletionArgs {
         ChatCompletionArgs {
             model: model.to_string(),
@@ -649,7 +528,6 @@ mod tests {
         }
     }
 
-    /// One inline-base64 image input.
     fn one_image() -> Vec<ImageInput> {
         vec![ImageInput {
             path: None,
@@ -659,9 +537,6 @@ mod tests {
         }]
     }
 
-    /// Mock `POST /chat/completions` answering "ok" only to a body that
-    /// contains `expected` (partial match), so a missing/misnested field fails
-    /// the call rather than passing silently.
     async fn mock_chat(expected: serde_json::Value) -> MockServer {
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
@@ -675,7 +550,6 @@ mod tests {
         mock
     }
 
-    /// Run `args` against a permissive mock and hand back the body it sent.
     async fn sent_body(args: ChatCompletionArgs) -> serde_json::Value {
         let mock = mock_chat(serde_json::json!({})).await;
         server_for(mock.uri())
@@ -687,7 +561,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Mock `GET /models` so a single model reports the given input modalities.
     async fn mock_model_modalities(mock: &MockServer, id: &str, input_modalities: &[&str]) {
         Mock::given(method("GET"))
             .and(path("/models"))
@@ -706,8 +579,6 @@ mod tests {
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
-            // Confirms system+user messages and that temperature/max_tokens are
-            // actually forwarded in the request body (not silently dropped).
             .and(body_partial_json(serde_json::json!({
                 "model": "openai/gpt-5.4",
                 "temperature": 0.5,
@@ -736,183 +607,216 @@ mod tests {
             .unwrap();
         let v = serde_json::to_value(&res).unwrap();
         assert_eq!(v["content"][0]["text"], "hello back");
-        // A plain completed answer is the single text block it always was.
         assert_eq!(v["content"].as_array().unwrap().len(), 1, "{v}");
 
-        // The text generation and its cost were recorded.
         let stats = tool_result_json(&server.get_usage_stats().await.unwrap());
         assert_eq!(stats["text_generations"], 1);
     }
 
-    /// The `reasoning` object is sent only when the caller asks for an effort.
-    /// Omitting it is what the official OpenRouter SDK does: the model then
-    /// applies its own catalog `default_effort`, which is NOT the same as off.
-    ///
-    /// The request body is captured and inspected rather than matched with
-    /// `body_partial_json`, because a partial match cannot prove a key is
-    /// *absent* - the default case is exactly the absence of `reasoning`.
     #[tokio::test]
-    async fn reasoning_effort_is_forwarded_and_omitted_by_default() {
-        for effort in [None, Some("none"), Some("high")] {
-            let body = sent_body(ChatCompletionArgs {
-                reasoning_effort: effort.map(str::to_string),
-                ..args("openai/gpt-5.6-sol", "hi")
-            })
-            .await;
-            match effort {
-                None => assert!(body.get("reasoning").is_none(), "sent: {body}"),
-                Some(e) => assert_eq!(body["reasoning"]["effort"], e),
+    async fn chat_completion_forwards_request_controls() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"]
+        });
+        let cases = [
+            (
+                "defaults send no optional controls",
+                serde_json::json!({}),
+                serde_json::json!({
+                    "reasoning": null, "seed": null, "top_p": null, "top_k": null, "stop": null,
+                    "frequency_penalty": null, "presence_penalty": null, "verbosity": null,
+                    "response_format": null, "plugins": null, "web_search_options": null,
+                    "provider": null
+                }),
+            ),
+            (
+                "reasoning effort none",
+                serde_json::json!({"reasoning_effort": "none"}),
+                serde_json::json!({"reasoning": {"effort": "none"}}),
+            ),
+            (
+                "reasoning effort high",
+                serde_json::json!({"reasoning_effort": "high"}),
+                serde_json::json!({"reasoning": {"effort": "high"}}),
+            ),
+            (
+                "reasoning budget and exclude",
+                serde_json::json!({"reasoning_max_tokens": 2000, "reasoning_exclude": true}),
+                serde_json::json!({"reasoning": {"max_tokens": 2000, "exclude": true}}),
+            ),
+            (
+                "sampling controls",
+                serde_json::json!({
+                    "seed": 42, "top_p": 0.9, "top_k": 40, "stop": ["END", "STOP"],
+                    "frequency_penalty": 0.5, "presence_penalty": -0.25, "verbosity": "low"
+                }),
+                serde_json::json!({
+                    "seed": 42, "top_p": 0.9, "top_k": 40, "stop": ["END", "STOP"],
+                    "frequency_penalty": 0.5, "presence_penalty": -0.25, "verbosity": "low"
+                }),
+            ),
+            (
+                "whitespace stop sequences kept, empty ones dropped",
+                serde_json::json!({"stop": ["\n", "", "\n\n"]}),
+                serde_json::json!({"stop": ["\n", "\n\n"]}),
+            ),
+            (
+                "provider routing with a stringified bool",
+                serde_json::json!({"provider": {
+                    "order": ["anthropic", "google-vertex"], "allow_fallbacks": "false"
+                }}),
+                serde_json::json!({"provider": {
+                    "order": ["anthropic", "google-vertex"], "allow_fallbacks": false
+                }}),
+            ),
+            (
+                "provider options",
+                serde_json::json!({"provider": {
+                    "only": ["openai"], "options": {"openai": {"max_tokens": 50}}
+                }}),
+                serde_json::json!({"provider": {
+                    "only": ["openai"], "options": {"openai": {"max_tokens": 50}}
+                }}),
+            ),
+            (
+                "json_schema",
+                serde_json::json!({"json_schema": schema}),
+                serde_json::json!({"response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "response", "strict": true, "schema": schema}
+                }}),
+            ),
+            (
+                "json_schema title names the format",
+                serde_json::json!({"json_schema": {"title": "Answer", "type": "object"}}),
+                serde_json::json!({"response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "Answer", "strict": true,
+                        "schema": {"title": "Answer", "type": "object"}
+                    }
+                }}),
+            ),
+            (
+                "json_mode",
+                serde_json::json!({"json_mode": true}),
+                serde_json::json!({"response_format": {"type": "json_object"}}),
+            ),
+            (
+                "json_mode off",
+                serde_json::json!({"json_mode": false}),
+                serde_json::json!({"response_format": null}),
+            ),
+            (
+                "web search with options",
+                serde_json::json!({"web_search": {
+                    "engine": "exa", "max_results": "3",
+                    "include_domains": ["example.com", " "],
+                    "search_context_size": "high"
+                }}),
+                serde_json::json!({
+                    "plugins": [{
+                        "id": "web", "engine": "exa", "max_results": 3,
+                        "include_domains": ["example.com"]
+                    }],
+                    "web_search_options": {"search_context_size": "high"}
+                }),
+            ),
+            (
+                "web search enabled without options",
+                serde_json::json!({"web_search": {"enabled": true}}),
+                serde_json::json!({"plugins": [{"id": "web"}], "web_search_options": null}),
+            ),
+            (
+                "pdf engine is normalized",
+                serde_json::json!({"pdf_engine": " Mistral-OCR "}),
+                serde_json::json!({"plugins": [
+                    {"id": "file-parser", "pdf": {"engine": "mistral-ocr"}}
+                ]}),
+            ),
+            (
+                "pdf engine follows the web plugin",
+                serde_json::json!({"pdf_engine": "native", "web_search": {"enabled": true}}),
+                serde_json::json!({"plugins": [
+                    {"id": "web"}, {"id": "file-parser", "pdf": {"engine": "native"}}
+                ]}),
+            ),
+        ];
+        for (case, extra, want) in cases {
+            let mut input = serde_json::json!({"model": "m", "prompt": "hi"});
+            for (key, value) in extra.as_object().unwrap() {
+                input[key] = value.clone();
+            }
+            let body = sent_body(serde_json::from_value(input).unwrap()).await;
+            for (key, value) in want.as_object().unwrap() {
+                if value.is_null() {
+                    assert!(body.get(key).is_none(), "{case}: {key} leaked into {body}");
+                } else {
+                    assert_eq!(&body[key], value, "{case}: {key}");
+                }
             }
         }
     }
 
-    /// The budget form: `max_tokens` + `exclude` go out under `reasoning`, with
-    /// no `effort` key; effort and a budget together are refused before any call.
     #[tokio::test]
-    async fn reasoning_budget_and_exclude_are_forwarded_and_effort_conflict_is_rejected() {
-        let body = sent_body(ChatCompletionArgs {
-            reasoning_max_tokens: Some(2000),
-            reasoning_exclude: Some(true),
-            ..args("anthropic/claude-sonnet-4.6", "hi")
-        })
-        .await;
-        assert_eq!(
-            body["reasoning"],
-            serde_json::json!({"max_tokens": 2000, "exclude": true}),
-            "sent: {body}"
-        );
-
-        let server = server_for("http://127.0.0.1:9".to_string());
-        let err = server
-            .chat_completion(Parameters(ChatCompletionArgs {
-                reasoning_effort: Some("high".to_string()),
-                reasoning_max_tokens: Some(2000),
-                ..args("m", "hi")
-            }))
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("reasoning_effort")
-                && err.message.contains("reasoning_max_tokens"),
-            "got: {}",
-            err.message
-        );
-    }
-
-    /// Every sampling knob reaches the wire under its documented name; `stop`
-    /// is omitted when empty (partial match cannot prove absence, so the body
-    /// is inspected for that half).
-    #[tokio::test]
-    async fn chat_completion_forwards_sampling_controls() {
-        let mock = mock_chat(serde_json::json!({
-            "seed": 42,
-            "top_p": 0.9,
-            "top_k": 40,
-            "stop": ["END", "STOP"],
-            "frequency_penalty": 0.5,
-            "presence_penalty": -0.25,
-            "verbosity": "low"
-        }))
-        .await;
-        server_for(mock.uri())
-            .chat_completion(Parameters(ChatCompletionArgs {
-                seed: Some(42),
-                top_p: Some(0.9),
-                top_k: Some(40),
-                stop: vec!["END".to_string(), "STOP".to_string()],
-                frequency_penalty: Some(0.5),
-                presence_penalty: Some(-0.25),
-                verbosity: Some("low".to_string()),
-                ..args("m", "hi")
-            }))
-            .await
-            .unwrap();
-
-        let body = sent_body(args("m", "hi")).await;
-        for key in [
-            "seed",
-            "top_p",
-            "top_k",
-            "stop",
-            "frequency_penalty",
-            "presence_penalty",
-            "verbosity",
-            "response_format",
-            "plugins",
-            "web_search_options",
-            "provider",
-        ] {
-            assert!(body.get(key).is_none(), "{key} leaked into: {body}");
+    async fn chat_completion_rejects_invalid_arguments_before_any_call() {
+        let cases: [(&str, serde_json::Value, &[&str]); 7] = [
+            (
+                "blank prompt",
+                serde_json::json!({"prompt": "   "}),
+                &["prompt", "no defaults"],
+            ),
+            (
+                "reasoning effort with a reasoning budget",
+                serde_json::json!({"reasoning_effort": "high", "reasoning_max_tokens": 2000}),
+                &["reasoning_effort", "reasoning_max_tokens"],
+            ),
+            (
+                "unsupported provider sort",
+                serde_json::json!({"provider": {"sort": "cheapest"}}),
+                &["sort"],
+            ),
+            (
+                "json_mode with json_schema",
+                serde_json::json!({"json_mode": true, "json_schema": {"type": "object"}}),
+                &["json_mode", "json_schema"],
+            ),
+            (
+                "web search options while disabled",
+                serde_json::json!({"web_search": {"enabled": false, "engine": "exa"}}),
+                &["enabled"],
+            ),
+            (
+                "unknown pdf engine",
+                serde_json::json!({"pdf_engine": "tesseract"}),
+                &["pdf_engine", "mistral-ocr"],
+            ),
+            (
+                "file without data",
+                serde_json::json!({"files": [{"filename": "a.pdf"}]}),
+                &["exactly one of"],
+            ),
+        ];
+        let mock = MockServer::start().await;
+        let server = server_for(mock.uri());
+        for (case, extra, needles) in cases {
+            let mut input = serde_json::json!({"model": "m", "prompt": "hi"});
+            for (key, value) in extra.as_object().unwrap() {
+                input[key] = value.clone();
+            }
+            let err = server
+                .chat_completion(Parameters(serde_json::from_value(input).unwrap()))
+                .await
+                .unwrap_err();
+            for needle in needles {
+                assert!(err.message.contains(needle), "{case}: {}", err.message);
+            }
         }
+        assert!(mock.received_requests().await.unwrap().is_empty());
     }
 
-    /// Whitespace is the content of a stop sequence, so `"\n"` reaches the wire.
-    /// Only the empty string, which can match nothing, is dropped.
-    #[tokio::test]
-    async fn chat_completion_keeps_whitespace_stop_sequences() {
-        let mock = mock_chat(serde_json::json!({"stop": ["\n", "\n\n"]})).await;
-        server_for(mock.uri())
-            .chat_completion(Parameters(ChatCompletionArgs {
-                stop: vec!["\n".to_string(), String::new(), "\n\n".to_string()],
-                ..args("m", "hi")
-            }))
-            .await
-            .expect("the stop sequences must match the mock");
-    }
-
-    /// Routing goes out as `provider` with the exact keys OpenRouter documents
-    /// for chat; the block arrives the way a client sends it (lenient path).
-    #[tokio::test]
-    async fn chat_completion_forwards_provider_routing() {
-        let mock = mock_chat(serde_json::json!({
-            "provider": {"order": ["anthropic", "google-vertex"], "allow_fallbacks": false}
-        }))
-        .await;
-        let args: ChatCompletionArgs = serde_json::from_value(serde_json::json!({
-            "model": "anthropic/claude-sonnet-4.6",
-            "prompt": "hi",
-            "provider": {"order": ["anthropic", "google-vertex"], "allow_fallbacks": "false"}
-        }))
-        .unwrap();
-        server_for(mock.uri())
-            .chat_completion(Parameters(args))
-            .await
-            .unwrap();
-
-        // An invalid block is rejected before any HTTP call.
-        let bad: ChatCompletionArgs = serde_json::from_value(serde_json::json!({
-            "model": "m", "prompt": "hi", "provider": {"sort": "cheapest"}
-        }))
-        .unwrap();
-        let err = server_for("http://127.0.0.1:9".to_string())
-            .chat_completion(Parameters(bad))
-            .await
-            .unwrap_err();
-        assert!(err.message.contains("sort"), "got: {}", err.message);
-    }
-
-    /// `ProviderPreferences.options` (openapi.json, 2026-10-22) reaches the
-    /// chat body keyed by provider slug, next to the routing keys.
-    #[tokio::test]
-    async fn chat_completion_forwards_provider_options() {
-        let mock = mock_chat(serde_json::json!({
-            "provider": {"only": ["openai"], "options": {"openai": {"max_tokens": 50}}}
-        }))
-        .await;
-        let args: ChatCompletionArgs = serde_json::from_value(serde_json::json!({
-            "model": "openai/gpt-5",
-            "prompt": "hi",
-            "provider": {"only": ["openai"], "options": {"openai": {"max_tokens": 50}}}
-        }))
-        .unwrap();
-        server_for(mock.uri())
-            .chat_completion(Parameters(args))
-            .await
-            .expect("provider.options must reach the wire");
-    }
-
-    /// OpenRouter limits `json_schema.name` to `[A-Za-z0-9_-]{1,64}`; a
-    /// human title is made to fit instead of failing upstream.
     #[test]
     fn json_schema_name_is_made_valid_from_the_title() {
         let name = |title: serde_json::Value| {
@@ -929,174 +833,6 @@ mod tests {
         assert_eq!(name(serde_json::json!(42)), "response");
     }
 
-    #[tokio::test]
-    async fn json_schema_and_json_mode_set_response_format_and_are_exclusive() {
-        // A schema without a title is named "response" and is strict.
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": {"answer": {"type": "string"}},
-            "required": ["answer"]
-        });
-        let mock = mock_chat(serde_json::json!({
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": "response", "strict": true, "schema": schema}
-            }
-        }))
-        .await;
-        let args_json = serde_json::json!({"model": "m", "prompt": "hi", "json_schema": schema});
-        server_for(mock.uri())
-            .chat_completion(Parameters(serde_json::from_value(args_json).unwrap()))
-            .await
-            .unwrap();
-
-        // A top-level title becomes the name.
-        let body = sent_body(
-            serde_json::from_value(serde_json::json!({
-                "model": "m", "prompt": "hi",
-                "json_schema": {"title": "Answer", "type": "object"}
-            }))
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(body["response_format"]["json_schema"]["name"], "Answer");
-
-        // json_mode alone is the json_object form.
-        let body = sent_body(ChatCompletionArgs {
-            json_mode: Some(true),
-            ..args("m", "hi")
-        })
-        .await;
-        assert_eq!(
-            body["response_format"],
-            serde_json::json!({"type": "json_object"})
-        );
-        // json_mode: false sends nothing.
-        let body = sent_body(ChatCompletionArgs {
-            json_mode: Some(false),
-            ..args("m", "hi")
-        })
-        .await;
-        assert!(body.get("response_format").is_none(), "sent: {body}");
-
-        // Both together are a contradiction, refused before any call.
-        let err = server_for("http://127.0.0.1:9".to_string())
-            .chat_completion(Parameters(
-                serde_json::from_value(serde_json::json!({
-                    "model": "m", "prompt": "hi", "json_mode": true,
-                    "json_schema": {"type": "object"}
-                }))
-                .unwrap(),
-            ))
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("json_mode") && err.message.contains("json_schema"),
-            "got: {}",
-            err.message
-        );
-    }
-
-    #[tokio::test]
-    async fn web_search_attaches_the_web_plugin_and_search_options() {
-        let mock = mock_chat(serde_json::json!({
-            "plugins": [{
-                "id": "web",
-                "engine": "exa",
-                "max_results": 3,
-                "include_domains": ["example.com"]
-            }],
-            "web_search_options": {"search_context_size": "high"}
-        }))
-        .await;
-        server_for(mock.uri())
-            .chat_completion(Parameters(
-                serde_json::from_value(serde_json::json!({
-                    "model": "m", "prompt": "hi",
-                    "web_search": {
-                        "engine": "exa", "max_results": "3",
-                        "include_domains": ["example.com", " "],
-                        "search_context_size": "high"
-                    }
-                }))
-                .unwrap(),
-            ))
-            .await
-            .unwrap();
-
-        // `enabled: true` alone is the bare plugin, with no search options.
-        let body = sent_body(ChatCompletionArgs {
-            web_search: WebSearchArgs {
-                enabled: Some(true),
-                ..Default::default()
-            },
-            ..args("m", "hi")
-        })
-        .await;
-        assert_eq!(body["plugins"], serde_json::json!([{"id": "web"}]));
-        assert!(body.get("web_search_options").is_none(), "sent: {body}");
-
-        // `enabled: false` with knobs set is a contradiction.
-        let err = server_for("http://127.0.0.1:9".to_string())
-            .chat_completion(Parameters(ChatCompletionArgs {
-                web_search: WebSearchArgs {
-                    enabled: Some(false),
-                    engine: Some("exa".to_string()),
-                    ..Default::default()
-                },
-                ..args("m", "hi")
-            }))
-            .await
-            .unwrap_err();
-        assert!(err.message.contains("enabled"), "got: {}", err.message);
-    }
-
-    #[tokio::test]
-    async fn pdf_engine_attaches_the_file_parser_plugin_and_is_validated() {
-        let mock = mock_chat(serde_json::json!({
-            "plugins": [{"id": "file-parser", "pdf": {"engine": "mistral-ocr"}}]
-        }))
-        .await;
-        server_for(mock.uri())
-            .chat_completion(Parameters(ChatCompletionArgs {
-                pdf_engine: Some(" Mistral-OCR ".to_string()),
-                ..args("m", "hi")
-            }))
-            .await
-            .unwrap();
-
-        // Both plugins together, web first.
-        let body = sent_body(ChatCompletionArgs {
-            pdf_engine: Some("native".to_string()),
-            web_search: WebSearchArgs {
-                enabled: Some(true),
-                ..Default::default()
-            },
-            ..args("m", "hi")
-        })
-        .await;
-        assert_eq!(
-            body["plugins"],
-            serde_json::json!([{"id": "web"}, {"id": "file-parser", "pdf": {"engine": "native"}}])
-        );
-
-        let err = server_for("http://127.0.0.1:9".to_string())
-            .chat_completion(Parameters(ChatCompletionArgs {
-                pdf_engine: Some("tesseract".to_string()),
-                ..args("m", "hi")
-            }))
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("pdf_engine") && err.message.contains("mistral-ocr"),
-            "got: {}",
-            err.message
-        );
-    }
-
-    /// OpenRouter rejects a decisions model on `/chat/completions` with a 400
-    /// naming it as such; the error keeps the upstream text and points at
-    /// `make_decisions`. Other 400s get no hint.
     #[tokio::test]
     async fn chat_completion_points_a_decisions_model_at_make_decisions() {
         let mock = MockServer::start().await;
@@ -1127,90 +863,77 @@ mod tests {
         assert!(!err.message.contains("make_decisions"), "{}", err.message);
     }
 
-    /// Reasoning text, web citations, a truncation finish_reason and the token
-    /// counts come back in a second JSON block; the reply stays block 0.
     #[tokio::test]
-    async fn chat_completion_surfaces_reasoning_annotations_and_truncation() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).insert_header("x-generation-id", "gen-c1").set_body_json(serde_json::json!({
-                "choices": [{
+    async fn chat_completion_reports_metadata_after_the_text() {
+        let cases = [
+            (
+                "plain reply",
+                "gen-plain",
+                serde_json::json!({
+                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+                }),
+                "ok",
+                serde_json::json!({"generation_id": "gen-plain", "finish_reason": "stop"}),
+            ),
+            (
+                "reasoning, annotations and truncation",
+                "gen-c1",
+                serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": {
+                            "content": "The answer",
+                            "reasoning": "Let me think.",
+                            "annotations": [
+                                {"type": "url_citation", "url_citation": {
+                                    "url": "https://example.com/a", "title": "A", "content": "snippet",
+                                    "start_index": 0, "end_index": 3, "extra": "dropped"
+                                }},
+                                {"type": "file", "file": {"hash": "abc"}}
+                            ]
+                        }
+                    }],
+                    "usage": {"cost": 0.01, "prompt_tokens": 12, "completion_tokens": 34}
+                }),
+                "The answer",
+                serde_json::json!({
+                    "generation_id": "gen-c1",
+                    "reasoning": "Let me think.",
                     "finish_reason": "length",
-                    "message": {
-                        "content": "The answer",
-                        "reasoning": "Let me think.",
-                        "annotations": [
-                            {"type": "url_citation", "url_citation": {
-                                "url": "https://example.com/a", "title": "A", "content": "snippet",
-                                "start_index": 0, "end_index": 3, "extra": "dropped"
-                            }},
-                            {"type": "file", "file": {"hash": "abc"}}
-                        ]
-                    }
-                }],
-                "usage": {"cost": 0.01, "prompt_tokens": 12, "completion_tokens": 34}
-            })))
-            .mount(&mock)
-            .await;
-        let res = server_for(mock.uri())
-            .chat_completion(Parameters(args("m", "hi")))
-            .await
-            .unwrap();
-        let v = serde_json::to_value(&res).unwrap();
-        assert_eq!(v["content"][0]["text"], "The answer");
-        let meta: serde_json::Value =
-            serde_json::from_str(v["content"][1]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(meta["generation_id"], "gen-c1");
-        assert_eq!(meta["reasoning"], "Let me think.");
-        assert_eq!(meta["finish_reason"], "length");
-        assert_eq!(meta["usage"]["prompt_tokens"], 12);
-        assert_eq!(meta["usage"]["completion_tokens"], 34);
-        assert_eq!(
-            meta["annotations"][0],
-            serde_json::json!({
-                "type": "url_citation", "url": "https://example.com/a", "title": "A",
-                "content": "snippet", "start_index": 0, "end_index": 3
-            })
-        );
-        // Non-citation annotations pass through raw.
-        assert_eq!(meta["annotations"][1]["file"]["hash"], "abc");
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 34},
+                    "annotations": [
+                        {
+                            "type": "url_citation", "url": "https://example.com/a", "title": "A",
+                            "content": "snippet", "start_index": 0, "end_index": 3
+                        },
+                        {"type": "file", "file": {"hash": "abc"}}
+                    ]
+                }),
+            ),
+        ];
+        for (case, generation_id, reply, text, want_meta) in cases {
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-generation-id", generation_id)
+                        .set_body_json(reply),
+                )
+                .mount(&mock)
+                .await;
+            let res = server_for(mock.uri())
+                .chat_completion(Parameters(args("m", "hi")))
+                .await
+                .unwrap();
+            let v = serde_json::to_value(&res).unwrap();
+            assert_eq!(v["content"][0]["text"], text, "{case}");
+            let meta: serde_json::Value =
+                serde_json::from_str(v["content"][1]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(meta, want_meta, "{case}");
+        }
     }
 
-    /// A plain completed reply that carries a generation id still gets the
-    /// second block, holding just that id: it is what `get_generation` takes
-    /// to close the cost loop, so it cannot be dropped when nothing else is
-    /// noteworthy.
-    #[tokio::test]
-    async fn chat_completion_reports_the_generation_id_even_for_a_plain_reply() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("x-generation-id", "gen-plain")
-                    .set_body_json(serde_json::json!({
-                        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
-                    })),
-            )
-            .mount(&mock)
-            .await;
-        let res = server_for(mock.uri())
-            .chat_completion(Parameters(args("m", "hi")))
-            .await
-            .unwrap();
-        let v = serde_json::to_value(&res).unwrap();
-        assert_eq!(v["content"][0]["text"], "ok");
-        let meta: serde_json::Value =
-            serde_json::from_str(v["content"][1]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            meta,
-            serde_json::json!({"generation_id": "gen-plain", "finish_reason": "stop"})
-        );
-    }
-
-    /// chat_completion writes nothing (like describe_image/transcribe_audio), so
-    /// its tools/list annotation must say so.
     #[test]
     fn chat_completion_is_annotated_read_only() {
         let server = server_for("http://127.0.0.1:9".to_string());
@@ -1224,148 +947,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_completion_requires_prompt() {
-        // Validation runs before any HTTP call.
-        let server = server_for("http://127.0.0.1:9".to_string());
-        // blank-after-trim counts as missing
-        let err = server
-            .chat_completion(Parameters(args("m", "   ")))
-            .await
-            .unwrap_err();
-        assert!(err.message.contains("prompt"));
-        assert!(err.message.contains("no defaults"));
+    async fn chat_completion_sends_an_image_unless_the_model_is_known_text_only() {
+        let cases = [
+            (
+                "vision model",
+                "google/gemini-2.5-flash",
+                serde_json::json!({
+                    "id": "google/gemini-2.5-flash",
+                    "architecture": {"input_modalities": ["text", "image"]}
+                }),
+            ),
+            (
+                "unknown modalities",
+                "obscure/vision-model",
+                serde_json::json!({"id": "obscure/vision-model"}),
+            ),
+            (
+                "capability lookup misses",
+                "google/gemini-2.5-flash:nitro",
+                serde_json::json!({
+                    "id": "some/other-model",
+                    "architecture": {"input_modalities": ["text"]}
+                }),
+            ),
+        ];
+        for (case, model, catalog_entry) in cases {
+            let mock = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/models"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"data": [catalog_entry]})),
+                )
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .and(body_partial_json(serde_json::json!({
+                    "model": model,
+                    "messages": [
+                        {"role": "user", "content": [
+                            {"type": "text"},
+                            {"type": "image_url"}
+                        ]}
+                    ]
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"content": "a tiny blue square"}}]
+                })))
+                .mount(&mock)
+                .await;
+            let res = server_for(mock.uri())
+                .chat_completion(Parameters(ChatCompletionArgs {
+                    images: one_image(),
+                    ..args(model, "what is this?")
+                }))
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {}", e.message));
+            let v = serde_json::to_value(&res).unwrap();
+            assert_eq!(v["content"][0]["text"], "a tiny blue square", "{case}");
+        }
     }
 
-    #[tokio::test]
-    async fn chat_completion_sends_image_to_vision_model() {
-        let mock = MockServer::start().await;
-        // The model declares image input, so the request is allowed through...
-        mock_model_modalities(&mock, "google/gemini-2.5-flash", &["text", "image"]).await;
-        // ...and the user message is sent as a text-part + image-part array.
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .and(body_partial_json(serde_json::json!({
-                "model": "google/gemini-2.5-flash",
-                "messages": [
-                    {"role": "user", "content": [
-                        {"type": "text"},
-                        {"type": "image_url"}
-                    ]}
-                ]
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{"message": {"content": "a tiny blue square"}}],
-                "usage": {"cost": 0.001}
-            })))
-            .mount(&mock)
-            .await;
-
-        let server = server_for(mock.uri());
-        let res = server
-            .chat_completion(Parameters(ChatCompletionArgs {
-                images: one_image(),
-                ..args("google/gemini-2.5-flash", "what is this?")
-            }))
-            .await
-            .unwrap();
-        let v = serde_json::to_value(&res).unwrap();
-        assert_eq!(v["content"][0]["text"], "a tiny blue square");
-    }
-
-    #[tokio::test]
-    async fn chat_completion_rejects_image_for_text_only_model() {
-        let mock = MockServer::start().await;
-        // Only `/models` is mocked: a text-only model must be rejected BEFORE any
-        // call to `/chat/completions` (which has no mock and would 404).
-        mock_model_modalities(&mock, "openai/gpt-5.4", &["text"]).await;
-
-        let server = server_for(mock.uri());
-        let err = server
-            .chat_completion(Parameters(ChatCompletionArgs {
-                images: one_image(),
-                ..args("openai/gpt-5.4", "what is this?")
-            }))
-            .await
-            .unwrap_err();
-        assert!(err.message.contains("does not accept image input"));
-        // No generation should have been recorded (rejected before the API call).
-        let stats = tool_result_json(&server.get_usage_stats().await.unwrap());
-        assert_eq!(stats["text_generations"], 0);
-    }
-
-    #[tokio::test]
-    async fn chat_completion_allows_image_when_modalities_unknown() {
-        // The catalog entry matches by id but reports no architecture/modalities.
-        // The gate must fail open (treat "unknown" as allowed), not reject with [].
-        let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{ "id": "obscure/vision-model" }]
-            })))
-            .mount(&mock)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{"message": {"content": "looks like an owl"}}]
-            })))
-            .mount(&mock)
-            .await;
-
-        let server = server_for(mock.uri());
-        let res = server
-            .chat_completion(Parameters(ChatCompletionArgs {
-                images: one_image(),
-                ..args("obscure/vision-model", "what is this?")
-            }))
-            .await
-            .unwrap();
-        let v = serde_json::to_value(&res).unwrap();
-        assert_eq!(v["content"][0]["text"], "looks like an owl");
-    }
-
-    #[tokio::test]
-    async fn chat_completion_allows_image_when_capability_lookup_misses() {
-        // A routing-suffixed / search-missed id isn't surfaced by the `q` search,
-        // so model_input_modalities errors. The gate must fail open rather than
-        // hard-reject a call the real /chat/completions would accept.
-        let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{ "id": "some/other-model", "architecture": {"input_modalities": ["text"]} }]
-            })))
-            .mount(&mock)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{"message": {"content": "described"}}]
-            })))
-            .mount(&mock)
-            .await;
-
-        let server = server_for(mock.uri());
-        let res = server
-            .chat_completion(Parameters(ChatCompletionArgs {
-                images: one_image(),
-                ..args("google/gemini-2.5-flash:nitro", "what is this?")
-            }))
-            .await
-            .unwrap();
-        let v = serde_json::to_value(&res).unwrap();
-        assert_eq!(v["content"][0]["text"], "described");
-    }
-
-    /// Mock `GET /models` so `id` reports every input modality.
     async fn mock_omni_model(mock: &MockServer, id: &str) {
         mock_model_modalities(mock, id, &["text", "image", "file", "audio", "video"]).await;
     }
 
-    /// Every multimodal kind reaches the wire as its documented part, in the
-    /// fixed order text, images, files, audio, videos; local bytes become data
-    /// URLs with the right MIME, a video URL passes through untouched.
     #[tokio::test]
     async fn chat_completion_sends_file_audio_and_video_parts_in_order() {
         let mock = MockServer::start().await;
@@ -1427,10 +1074,6 @@ mod tests {
         );
     }
 
-    /// Every input is checked locally before the capability gate, so a
-    /// malformed later list is reported even when an earlier kind would fail
-    /// the gate. The catalog is asked once per call, however many kinds are
-    /// present, even when its answer is "unknown" and so is not cached.
     #[tokio::test]
     async fn chat_completion_checks_all_inputs_before_one_catalog_lookup() {
         let mock = MockServer::start().await;
@@ -1479,15 +1122,16 @@ mod tests {
             .unwrap();
     }
 
-    /// The capability gate is per kind: a model whose catalog entry lists only
-    /// text+image rejects file, audio and video inputs before any chat call,
-    /// each naming the modality to look for.
     #[tokio::test]
     async fn chat_completion_gates_each_input_modality() {
         let mock = MockServer::start().await;
-        mock_model_modalities(&mock, "openai/gpt-5.4", &["text", "image"]).await;
+        mock_model_modalities(&mock, "openai/gpt-5.4", &["text"]).await;
         let server = server_for(mock.uri());
         let cases = [
+            (
+                serde_json::json!({"images": [{"base64": valid_png_b64()}]}),
+                "image",
+            ),
             (
                 serde_json::json!({"files": [{"base64": "JVBERi0=", "filename": "a.pdf"}]}),
                 "file",
@@ -1520,7 +1164,6 @@ mod tests {
                 err.message
             );
         }
-        // Nothing reached /chat/completions.
         assert!(
             mock.received_requests()
                 .await
@@ -1528,25 +1171,10 @@ mod tests {
                 .iter()
                 .all(|r| r.url.path() == "/models")
         );
-        // A malformed entry is reported before the gate runs (no fetch, no catalog).
-        let bad: ChatCompletionArgs = serde_json::from_value(serde_json::json!({
-            "model": "m", "prompt": "hi", "files": [{"filename": "a.pdf"}]
-        }))
-        .unwrap();
-        let err = server_for("http://127.0.0.1:9".to_string())
-            .chat_completion(Parameters(bad))
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("exactly one of"),
-            "got: {}",
-            err.message
-        );
+        let stats = tool_result_json(&server.get_usage_stats().await.unwrap());
+        assert_eq!(stats["text_generations"], 0);
     }
 
-    /// The nested `web_search` and `provider` blocks are optional `$ref`s on
-    /// the root, `json_schema` is an open object (never a bare `true`), and
-    /// the multimodal lists are arrays of their own `$defs` types.
     #[test]
     fn nested_blocks_are_optional_refs_and_json_schema_is_an_open_object() {
         let schema = crate::server::schema::schema_json::<ChatCompletionArgs>();

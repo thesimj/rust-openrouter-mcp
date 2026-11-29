@@ -1,6 +1,3 @@
-//! Synchronous audio endpoints: `POST /api/v1/audio/speech` (text-to-speech)
-//! and `POST /api/v1/audio/transcriptions` (speech-to-text).
-
 use anyhow::{Context, Result};
 use reqwest::Method;
 use serde_json::Value;
@@ -10,10 +7,6 @@ use crate::openrouter::{
 };
 
 impl OpenRouterClient {
-    /// `POST /api/v1/audio/speech` - synchronous text-to-speech. Returns the raw
-    /// audio bytes (OpenAI-Speech-compatible), the content type, and the
-    /// `X-Generation-Id` header when present. On a non-2xx status the upstream
-    /// error body is surfaced (bounded to `MAX_ERROR_BODY_CHARS`).
     pub async fn speech(&self, req: &SpeechBody) -> Result<SpeechResult> {
         let rb = self.request(Method::POST, "/audio/speech").json(req);
         let resp = self.send_checked(rb, "/audio/speech").await?;
@@ -38,11 +31,6 @@ impl OpenRouterClient {
         })
     }
 
-    /// `POST /api/v1/audio/transcriptions` - synchronous speech-to-text.
-    /// Returns the raw response JSON: shape varies with `response_format`
-    /// (`json` is just `{text, usage}`; `verbose_json` adds `language`,
-    /// `duration`, `segments`, `words`, etc.), so the caller reads it untyped.
-    /// Also returns the `X-Generation-Id` header when present.
     pub async fn transcribe(&self, req: &TranscriptionBody) -> Result<(Value, Option<String>)> {
         let rb = self
             .request(Method::POST, "/audio/transcriptions")
@@ -100,8 +88,6 @@ mod tests {
     #[tokio::test]
     async fn speech_body_failures_preserve_unknown_billing_and_generation_id() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // Reject an oversized declaration without allocating that body, then
-        // exercise a truncated body without a generation header.
         for (length, generation_id) in [
             (
                 crate::openrouter::MAX_MEDIA_RESPONSE_BYTES + 1,

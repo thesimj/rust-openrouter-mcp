@@ -1,18 +1,7 @@
-//! DTOs for the dedicated image-generation endpoint (`POST /api/v1/images`).
-//!
-//! The endpoint returns base64 image bytes directly in `data[].b64_json`
-//! (this crate does not model chat-completions image output at all). `InputReference` (and its `ImageUrl`) and
-//! `Usage` are reused from the sibling DTO modules via the flat re-export.
-
 use serde::{Deserialize, Serialize};
 
 use super::{ImageProvider, InputReference, Usage};
 
-/// Request body for `POST /api/v1/images`. Optional fields are omitted when
-/// unset. `resolution`/`aspect_ratio` map from the tool's `image_size`/
-/// `aspect_ratio`; input images become `input_references`. The prompt and the
-/// references are borrowed: every variant of a job sends the same ones, and
-/// the references can be tens of MiB of data URLs.
 #[derive(Debug, Serialize)]
 pub struct ImagesRequest<'a> {
     pub model: String,
@@ -25,30 +14,20 @@ pub struct ImagesRequest<'a> {
     pub seed: Option<u64>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub input_references: &'a [InputReference],
-    /// "auto" | "low" | "medium" | "high" | "xhigh" | "max". Provider support
-    /// varies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<String>,
-    /// "png" | "jpeg" | "webp" | "svg". Provider support varies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_format: Option<String>,
-    /// "auto" | "transparent" | "opaque". Provider support varies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
-    /// 0-100, webp/jpeg only. Provider support varies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_compression: Option<u32>,
-    /// Output size: pixel dimensions ("2048x2048") or a tier ("2K"). A pixel
-    /// size sent together with `resolution`/`aspect_ratio` is a 400 upstream;
-    /// the domain layer refuses that combination before it gets here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
-    /// Provider routing subset plus per-provider passthrough `options`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<ImageProvider>,
 }
 
-/// Response from `POST /api/v1/images`.
 #[derive(Debug, Deserialize)]
 pub struct ImagesResponse {
     #[serde(default)]
@@ -57,9 +36,6 @@ pub struct ImagesResponse {
     pub usage: Option<Usage>,
 }
 
-/// One generated image: base64 bytes plus an optional MIME. OpenRouter sends
-/// `media_type` whenever the format is identifiable (raster ones included); it
-/// may be absent, and the bytes are sniffed either way.
 #[derive(Debug, Deserialize)]
 pub struct ImageData {
     pub b64_json: String,
@@ -73,114 +49,96 @@ mod tests {
     use crate::openrouter::{ImageProvider, ImageUrl};
     use serde_json::json;
 
-    /// The request omits empty/unset optionals and renders `input_references`
-    /// as the documented `image_url` content-part shape.
-    #[test]
-    fn images_request_serializes_minimally() {
-        let req = ImagesRequest {
-            model: "openai/gpt-image-2".to_string(),
+    fn request<'a>(model: &str, input_references: &'a [InputReference]) -> ImagesRequest<'a> {
+        ImagesRequest {
+            model: model.to_string(),
             prompt: "an owl",
-            resolution: Some("1K".to_string()),
-            aspect_ratio: Some("1:1".to_string()),
+            resolution: None,
+            aspect_ratio: None,
             seed: None,
-            input_references: &[InputReference::image(ImageUrl {
-                url: "data:image/png;base64,AAAA".to_string(),
-            })],
+            input_references,
             quality: None,
             output_format: None,
             background: None,
             output_compression: None,
             size: None,
             provider: None,
-        };
-        assert_eq!(
-            serde_json::to_value(&req).unwrap(),
-            json!({
-                "model": "openai/gpt-image-2",
-                "prompt": "an owl",
-                "resolution": "1K",
-                "aspect_ratio": "1:1",
-                "input_references": [
-                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
-                ]
-            })
-        );
+        }
     }
 
-    /// The new pass-through knobs (quality/output_format/background/
-    /// output_compression) reach the wire only when set.
     #[test]
-    fn images_request_serializes_new_optional_knobs() {
-        let req = ImagesRequest {
-            model: "openai/gpt-image-2".to_string(),
-            prompt: "an owl",
-            resolution: None,
-            aspect_ratio: None,
-            seed: None,
-            input_references: &[],
-            quality: Some("high".to_string()),
-            output_format: Some("webp".to_string()),
-            background: Some("transparent".to_string()),
-            output_compression: Some(80),
-            size: None,
-            provider: None,
-        };
-        assert_eq!(
-            serde_json::to_value(&req).unwrap(),
-            json!({
-                "model": "openai/gpt-image-2",
-                "prompt": "an owl",
-                "quality": "high",
-                "output_format": "webp",
-                "background": "transparent",
-                "output_compression": 80
-            })
-        );
-    }
-
-    /// `size` and the `/images` `provider` block reach the wire only when set,
-    /// with `provider` nested exactly as OpenRouter documents it (routing
-    /// subset plus `options` keyed by provider slug).
-    #[test]
-    fn images_request_serializes_size_and_provider_when_set() {
+    fn images_request_serializes_only_set_fields() {
+        let references = [InputReference::image(ImageUrl {
+            url: "data:image/png;base64,AAAA".to_string(),
+        })];
         let mut options = std::collections::BTreeMap::new();
         options.insert(
             "black-forest-labs".to_string(),
             json!({"steps": 28, "guidance": 3.5}),
         );
-        let req = ImagesRequest {
-            model: "black-forest-labs/flux.2-pro".to_string(),
-            prompt: "an owl",
-            resolution: None,
-            aspect_ratio: None,
-            seed: None,
-            input_references: &[],
-            quality: None,
-            output_format: None,
-            background: None,
-            output_compression: None,
-            size: Some("2048x2048".to_string()),
-            provider: Some(ImageProvider {
-                order: vec!["black-forest-labs".to_string()],
-                options,
-                ..Default::default()
-            }),
-        };
-        assert_eq!(
-            serde_json::to_value(&req).unwrap(),
-            json!({
-                "model": "black-forest-labs/flux.2-pro",
-                "prompt": "an owl",
-                "size": "2048x2048",
-                "provider": {
-                    "order": ["black-forest-labs"],
-                    "options": {"black-forest-labs": {"steps": 28, "guidance": 3.5}}
-                }
-            })
-        );
+        let cases = [
+            (
+                "resolution, aspect and references",
+                ImagesRequest {
+                    resolution: Some("1K".to_string()),
+                    aspect_ratio: Some("1:1".to_string()),
+                    ..request("openai/gpt-image-2", &references)
+                },
+                json!({
+                    "model": "openai/gpt-image-2",
+                    "prompt": "an owl",
+                    "resolution": "1K",
+                    "aspect_ratio": "1:1",
+                    "input_references": [
+                        { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+                    ]
+                }),
+            ),
+            (
+                "output knobs",
+                ImagesRequest {
+                    quality: Some("high".to_string()),
+                    output_format: Some("webp".to_string()),
+                    background: Some("transparent".to_string()),
+                    output_compression: Some(80),
+                    ..request("openai/gpt-image-2", &[])
+                },
+                json!({
+                    "model": "openai/gpt-image-2",
+                    "prompt": "an owl",
+                    "quality": "high",
+                    "output_format": "webp",
+                    "background": "transparent",
+                    "output_compression": 80
+                }),
+            ),
+            (
+                "size and provider",
+                ImagesRequest {
+                    size: Some("2048x2048".to_string()),
+                    provider: Some(ImageProvider {
+                        order: vec!["black-forest-labs".to_string()],
+                        options,
+                        ..Default::default()
+                    }),
+                    ..request("black-forest-labs/flux.2-pro", &[])
+                },
+                json!({
+                    "model": "black-forest-labs/flux.2-pro",
+                    "prompt": "an owl",
+                    "size": "2048x2048",
+                    "provider": {
+                        "order": ["black-forest-labs"],
+                        "options": {"black-forest-labs": {"steps": 28, "guidance": 3.5}}
+                    }
+                }),
+            ),
+        ];
+        for (case, req, want) in cases {
+            assert_eq!(serde_json::to_value(&req).unwrap(), want, "{case}");
+        }
     }
 
-    /// `media_type` is optional: a response may omit it, or carry one.
     #[test]
     fn images_response_parses_raster_and_vector() {
         let raster: ImagesResponse = serde_json::from_value(json!({

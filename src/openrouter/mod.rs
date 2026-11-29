@@ -1,8 +1,3 @@
-//! Minimal async REST client for the OpenRouter HTTP API.
-//!
-//! Covers model discovery, account information, chat, images, audio, video,
-//! embeddings, rerank, and the alpha decisions endpoint.
-
 mod client;
 mod dto;
 mod sse;
@@ -14,41 +9,19 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const BASE_URL: &str = "https://openrouter.ai/api/v1";
 
-/// Default app-attribution values sent on every request. OpenRouter uses these
-/// to build the app's page and rankings (purely informational; no effect on
-/// pricing or responses). Both are overridable via the `OPENROUTER_HTTP_REFERER`
-/// and `OPENROUTER_X_TITLE` env vars.
 const APP_REFERER: &str = "https://github.com/thesimj/rust-openrouter-mcp";
 const APP_TITLE: &str = "rust-openrouter-mcp";
 
-/// Stall detection, not a deadline. `read_timeout` resets after every successful
-/// read, so a slow-but-progressing transfer is never cut off - which matters
-/// because `download_video` and `transcribe_audio` move tens of megabytes and
-/// can take longer than the generation request. A total `timeout()` would cap those by wall
-/// clock and fail a video generation that already succeeded and was paid for.
-///
-/// The caveat that sets the value: `/images` is synchronous and buffered. It
-/// sends no bytes at all until the image is finished, so there is nothing for
-/// the timer to reset on and it becomes a generation deadline in practice. At
-/// 60s that killed real work - bytedance-seed/seedream-5-0-pro took a measured
-/// 154s for one 1K image, and the tool reported "operation timed out" for a
-/// request the provider went on to complete and bill. 300s covers the slow
-/// image models with headroom; a truly dead connection still dies, just later,
-/// and generation runs as a background task so nobody is blocked waiting.
+/// Per-read stall timer, not a deadline; /images sends nothing until done (seedream-5-0-pro: 154s).
 const READ_TIMEOUT_SECS: u64 = 300;
-/// Separate, because a peer that never completes the TCP/TLS handshake never
-/// produces a read for `READ_TIMEOUT_SECS` to bound.
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 
-/// Limits apply to decompressed response bytes, including chunked bodies.
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEDIA_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 2048;
 const MAX_UPSTREAM_REQUESTS: usize = 16;
-/// Bound upstream retry hints before converting them into timer deadlines.
 const MAX_RETRY_AFTER_SECS: u64 = 300;
 
-/// Own admission until the body is consumed or the response is dropped.
 pub(in crate::openrouter) struct BoundedResponse {
     response: reqwest::Response,
     _permit: OwnedSemaphorePermit,
@@ -101,9 +74,6 @@ impl BoundedResponse {
         Ok(bytes)
     }
 
-    /// Read the body (capped at [`MAX_JSON_BYTES`]) and decode it, with the
-    /// one decode-failure message every JSON endpoint reports (tests pin its
-    /// prefix), naming the endpoint by `label`.
     async fn decode<T: serde::de::DeserializeOwned>(self, label: &str) -> Result<T> {
         async {
             let bytes = self.read(MAX_JSON_BYTES).await?;
@@ -117,18 +87,12 @@ impl BoundedResponse {
         self.read(MAX_MEDIA_RESPONSE_BYTES).await
     }
 
-    /// Read a `text/event-stream` body, handing the `data` payload of every
-    /// event before the `[DONE]` sentinel to `on_payload` as it arrives, so a
-    /// caller can aggregate (or fail) without the whole body being buffered
-    /// first. `limit` bounds the raw bytes consumed, as [`read`](Self::read)
-    /// does. Returns whether the sentinel was seen: a body that ends cleanly
-    /// without it was cut short upstream, and what arrived may be incomplete.
+    /// Returns whether `[DONE]` arrived; a clean end without it means upstream cut the stream.
     async fn sse_each(
         mut self,
         limit: usize,
         mut on_payload: impl FnMut(&str) -> Result<()>,
     ) -> Result<bool> {
-        // `true` once the sentinel is seen; empty payloads carry nothing.
         fn deliver(payload: &str, on_payload: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
             let payload = payload.trim();
             if payload == sse::DONE {
@@ -160,7 +124,6 @@ impl BoundedResponse {
     }
 }
 
-/// Keep a small diagnostic prefix, without downloading the entire error body.
 async fn error_prefix(mut response: reqwest::Response) -> String {
     let mut bytes = Vec::new();
     while bytes.len() < MAX_ERROR_BYTES {
@@ -175,30 +138,17 @@ async fn error_prefix(mut response: reqwest::Response) -> String {
     truncate_error_body(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Build the shared `reqwest::Client`, attaching the OpenRouter app-attribution
-/// headers (`HTTP-Referer` / `X-OpenRouter-Title`) as defaults so every endpoint inherits
-/// them. Invalid optional headers are omitted. Client construction errors propagate.
 fn build_http_client() -> Result<reqwest::Client> {
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
     let referer = std::env::var("OPENROUTER_HTTP_REFERER").unwrap_or_else(|_| APP_REFERER.into());
     let title = std::env::var("OPENROUTER_X_TITLE").unwrap_or_else(|_| APP_TITLE.into());
     let mut headers = HeaderMap::new();
-    // Header names are case-insensitive on the wire; `from_static` requires
-    // lowercase. OpenRouter documents them as `HTTP-Referer` /
-    // `X-OpenRouter-Title` (the older `X-Title` is kept only for backwards
-    // compatibility; https://openrouter.ai/docs/app-attribution, 2026-09-25).
     if let Ok(v) = HeaderValue::from_str(&referer) {
         headers.insert(HeaderName::from_static("http-referer"), v);
     }
     if let Ok(v) = HeaderValue::from_str(&title) {
         headers.insert(HeaderName::from_static("x-openrouter-title"), v);
     }
-    // reqwest applies no timeout of any kind by default. Without one, a provider
-    // that accepts the connection and then stalls hangs the MCP tool call
-    // forever, and a stalled background job parks a `Pending` entry that
-    // `TaskRegistry::prune_terminal` never evicts - so the registry's cap stops
-    // holding. Note this client is not the only one: `server::media::fetch_url`
-    // builds its own (pinned to a validated IP) and sets its own bounds.
     reqwest::Client::builder()
         .tls_backend_rustls()
         .default_headers(headers)
@@ -208,7 +158,6 @@ fn build_http_client() -> Result<reqwest::Client> {
         .context("could not build OpenRouter HTTP client")
 }
 
-/// Retain HTTP metadata so polling can distinguish transient errors.
 #[derive(Debug)]
 pub(crate) struct HttpFailure {
     pub status: reqwest::StatusCode,
@@ -245,7 +194,6 @@ fn retry_after(value: &str) -> Option<std::time::Duration> {
     )
 }
 
-/// Thin wrapper around `reqwest::Client` carrying the OpenRouter API key.
 #[derive(Clone)]
 pub struct OpenRouterClient {
     pub(in crate::openrouter) http: reqwest::Client,
@@ -254,15 +202,12 @@ pub struct OpenRouterClient {
     requests: Arc<Semaphore>,
 }
 
-/// Unwrap OpenRouter's `{"data": ...}` envelope when present; a body without
-/// it is returned as is.
 pub(in crate::openrouter) fn unwrap_data(mut body: serde_json::Value) -> serde_json::Value {
     body.get_mut("data")
         .map(serde_json::Value::take)
         .unwrap_or(body)
 }
 
-/// Extract the `X-Generation-Id` response header when present.
 pub(in crate::openrouter) fn generation_id(resp: &BoundedResponse) -> Option<String> {
     resp.headers()
         .get("x-generation-id")
@@ -270,8 +215,6 @@ pub(in crate::openrouter) fn generation_id(resp: &BoundedResponse) -> Option<Str
         .map(str::to_string)
 }
 
-/// Parse the bare `content-type` MIME (stripping any `; charset=...` suffix),
-/// falling back to `default` when the header is missing or unparsable.
 pub(in crate::openrouter) fn content_type(resp: &BoundedResponse, default: &str) -> String {
     resp.headers()
         .get("content-type")
@@ -285,9 +228,6 @@ pub(in crate::openrouter) fn content_type(resp: &BoundedResponse, default: &str)
         .unwrap_or_else(|| default.to_string())
 }
 
-/// One URL path segment from an id (a video job id): RFC 3986 unreserved
-/// characters and `:` stay, everything else is percent-encoded, `/` included,
-/// so a `?`, `#`, space or slash cannot end the segment.
 pub(in crate::openrouter) fn path_segment(id: &str) -> String {
     use std::fmt::Write as _;
     let mut segment = String::with_capacity(id.len());
@@ -301,10 +241,7 @@ pub(in crate::openrouter) fn path_segment(id: &str) -> String {
     segment
 }
 
-/// A model id (`author/slug`, `:free` variants included) as URL path
-/// segments: `/` still separates them and each is a [`path_segment`]. An
-/// empty, `.` or `..` segment is refused rather than encoded - URL parsers
-/// resolve `%2E%2E` like `..`, so it would climb to another endpoint.
+/// Refuses empty, `.` and `..` segments: URL parsers resolve `%2E%2E` like `..`.
 pub(in crate::openrouter) fn model_path(model_id: &str) -> Result<String> {
     let segments: Vec<&str> = model_id.split('/').collect();
     if segments
@@ -320,18 +257,10 @@ pub(in crate::openrouter) fn model_path(model_id: &str) -> Result<String> {
         .join("/"))
 }
 
-/// Most characters of an upstream error body kept in an error message. A JSON
-/// provider error is well under this; a proxy's HTML error page is not, and these
-/// errors surface in an MCP tool result, so an unbounded body would dump the whole
-/// page into the caller's context.
 const MAX_ERROR_BODY_CHARS: usize = 500;
+const MAX_UTF8_CHAR_BYTES: usize = 4;
+const _: () = assert!(MAX_ERROR_BYTES >= MAX_UTF8_CHAR_BYTES * MAX_ERROR_BODY_CHARS);
 
-// A UTF-8 char is at most 4 bytes, so the error prefix read from the wire must
-// hold that many bytes for the cut (and its "[truncated]" marker) to happen
-// whenever the body is longer.
-const _: () = assert!(MAX_ERROR_BYTES >= 4 * MAX_ERROR_BODY_CHARS);
-
-/// Bound an upstream error body to [`MAX_ERROR_BODY_CHARS`], marking a cut.
 pub(crate) fn truncate_error_body(mut body: String) -> String {
     if let Some((cut, _)) = body.char_indices().nth(MAX_ERROR_BODY_CHARS) {
         body.truncate(cut);
@@ -341,7 +270,6 @@ pub(crate) fn truncate_error_body(mut body: String) -> String {
 }
 
 impl OpenRouterClient {
-    /// Build a client, reading the key from `OPENROUTER_API_KEY`.
     pub fn from_env() -> Result<Self> {
         let api_key = std::env::var("OPENROUTER_API_KEY")
             .context("OPENROUTER_API_KEY environment variable is not set")?;
@@ -353,8 +281,6 @@ impl OpenRouterClient {
         })
     }
 
-    /// Build a client pointed at an arbitrary base URL. Used by tests to target
-    /// a local mock server instead of the live OpenRouter API.
     #[cfg(test)]
     pub(crate) fn with_base_url(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
@@ -365,17 +291,11 @@ impl OpenRouterClient {
         }
     }
 
-    /// The server root above the `/api/v1` prefix `base_url` carries, for the
-    /// endpoints OpenRouter serves outside it (`/api/alpha/decisions`). In
-    /// production `https://openrouter.ai/api/v1` -> `https://openrouter.ai`;
-    /// a test mock's bare `http://127.0.0.1:N` is returned unchanged.
     pub(in crate::openrouter) fn api_root(&self) -> &str {
         let trimmed = self.base_url.trim_end_matches('/');
         trimmed.strip_suffix("/api/v1").unwrap_or(trimmed)
     }
 
-    /// A request to `path` under the API base URL, carrying the bearer key.
-    /// Every endpoint starts here; the same `path` is its label in errors.
     pub(in crate::openrouter) fn request(
         &self,
         method: reqwest::Method,
@@ -386,7 +306,6 @@ impl OpenRouterClient {
             .bearer_auth(&self.api_key)
     }
 
-    /// Hold shared admission from request send until body consumption finishes.
     async fn send_response(
         &self,
         rb: reqwest::RequestBuilder,
@@ -408,7 +327,6 @@ impl OpenRouterClient {
         })
     }
 
-    /// Send a prepared request and retain a bounded diagnostic on HTTP failure.
     pub(in crate::openrouter) async fn send_checked(
         &self,
         rb: reqwest::RequestBuilder,
@@ -417,9 +335,6 @@ impl OpenRouterClient {
         self.send_response(rb, label).await?.checked(label).await
     }
 
-    /// [`send_checked`](Self::send_checked) plus JSON decoding, deriving the
-    /// decode-failure context from the same `label`. The endpoints that need the
-    /// raw response first (a header or the body bytes) call `send_checked`.
     pub(in crate::openrouter) async fn send_json<T: serde::de::DeserializeOwned>(
         &self,
         rb: reqwest::RequestBuilder,
@@ -428,11 +343,7 @@ impl OpenRouterClient {
         self.send_checked(rb, label).await?.decode(label).await
     }
 
-    /// [`send_json`](Self::send_json) for the endpoints whose 2xx means the
-    /// provider may already have billed: a body that cannot be decoded keeps a
-    /// [`billing::Receipt`](crate::billing::Receipt) with the `X-Generation-Id`
-    /// header on the error, so the caller can still account the charge. Returns
-    /// the decoded body and that header.
+    /// A 2xx may already be billed, so a decode error carries a Receipt with the generation id.
     pub(in crate::openrouter) async fn send_json_receipted<T: serde::de::DeserializeOwned>(
         &self,
         rb: reqwest::RequestBuilder,
@@ -456,9 +367,6 @@ impl OpenRouterClient {
 mod tests {
     use super::*;
 
-    /// `api_root` strips exactly the `/api/v1` prefix (and a trailing slash)
-    /// so alpha endpoints resolve under the same host; a mock's bare origin
-    /// stays as it is.
     #[test]
     fn api_root_strips_the_v1_prefix_only() {
         for (base, root) in [
@@ -474,17 +382,14 @@ mod tests {
 
     #[test]
     fn truncate_error_body_bounds_long_bodies_only() {
-        // A normal provider error passes through untouched.
         let short = r#"{"error":"unsupported model"}"#;
         assert_eq!(truncate_error_body(short.to_string()), short);
 
-        // An HTML error page is cut to the cap, and says so.
         let long = "x".repeat(MAX_ERROR_BODY_CHARS * 3);
         let cut = truncate_error_body(long);
         assert!(cut.starts_with(&"x".repeat(MAX_ERROR_BODY_CHARS)));
         assert!(cut.ends_with("... [truncated]"));
 
-        // Cutting mid-multibyte-character must not panic or split a char.
         let wide = "é".repeat(MAX_ERROR_BODY_CHARS * 2);
         assert!(truncate_error_body(wide).starts_with(&"é".repeat(MAX_ERROR_BODY_CHARS)));
     }
@@ -512,7 +417,6 @@ mod tests {
                 .contains("8-byte limit")
         );
 
-        // No Content-Length: enforce the cap after accumulating separate chunks.
         let (url, sender) =
             chunked_response("200 OK", vec![b"12345".to_vec(), b"6789".to_vec()], false).await;
         let response = client
@@ -608,11 +512,6 @@ mod tests {
         assert!(result.is_none());
     }
 
-    /// The one rule every paid JSON endpoint (chat, images, embeddings, rerank,
-    /// decisions, transcription, video submit) inherits: a 2xx whose body
-    /// cannot be decoded keeps a receipt carrying the `X-Generation-Id` header,
-    /// so the charge can still be accounted; an HTTP failure - no charge - has
-    /// no receipt, and its message names the endpoint and the status.
     #[tokio::test]
     async fn receipted_decode_keeps_receipt_on_malformed_2xx_but_not_on_http_failure() {
         use wiremock::matchers::method;

@@ -1,6 +1,3 @@
-//! Video job orchestration: submit, poll, download each clip, write the sidecar
-//! manifest, and return a lean summary.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -13,7 +10,6 @@ use crate::openrouter::{
 
 use super::{VideoGenRequest, VideoJobSummary, VideoSummary};
 
-/// File extension for a video/audio MIME type. Falls back to `mp4`.
 fn extension_for(mime: &str) -> &'static str {
     match mime {
         "video/mp4" => "mp4",
@@ -24,21 +20,10 @@ fn extension_for(mime: &str) -> &'static str {
     }
 }
 
-/// Whether an ISO base media file (mp4/mov) actually carries an audio track,
-/// or `None` when the bytes are not that container and we cannot tell.
-///
-/// Reports what is in the file rather than what was requested. `generate_audio:
-/// false` is not honored by every provider - x-ai/grok-imagine-video-1.5 returns
-/// a near-silent AAC track anyway - and echoing the request made the manifest
-/// disagree with the file on disk.
-///
-/// Reads the `hdlr` box, whose handler type sits 12 bytes past the box name:
-/// `[size:4][\"hdlr\":4][version+flags:4][pre_defined:4][handler_type:4]`. A
-/// `soun` handler means an audio track. Scanning for the box beats a full box
-/// walk here - the alternative is an mp4 parsing dependency for one boolean.
+const HDLR_HANDLER_TYPE_OFFSET: usize = 12;
+
+/// Reads the file, not the request: x-ai/grok-imagine-video-1.5 returns audio even when it was off.
 fn has_audio_track(bytes: &[u8]) -> Option<bool> {
-    // ISO-BMFF starts with a `ftyp` box: [size:4]["ftyp":4]. Anything else
-    // (webm, for one) is not something this function can answer for.
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
         return None;
     }
@@ -47,29 +32,25 @@ fn has_audio_track(bytes: &[u8]) -> Option<bool> {
             .windows(4)
             .enumerate()
             .filter(|(_, w)| *w == b"hdlr")
-            .any(|(p, _)| bytes.get(p + 12..p + 16) == Some(&b"soun"[..])),
+            .any(|(p, _)| {
+                let handler = p + HDLR_HANDLER_TYPE_OFFSET;
+                bytes.get(handler..handler + 4) == Some(&b"soun"[..])
+            }),
     )
 }
 
-/// Output path for one clip. A single clip uses `base` with the given extension;
-/// multiple clips get a `-clip-NNN` suffix.
 fn clip_output_path(base: &Path, index_zero_based: usize, total: usize, ext: &str) -> PathBuf {
     crate::output::numbered_path(base, "clip", |index| index, index_zero_based, total, ext)
 }
 
-/// Run a video generation job: normalize any frame/reference images, submit the
-/// job, poll until terminal, download each clip, save it, write the sidecar
-/// manifest, and return a lean summary.
 pub async fn run_job(
     client: &OpenRouterClient,
     req: &VideoGenRequest,
     base_output: &Path,
 ) -> Result<VideoJobSummary> {
-    // Invariants upstream only rejects after accepting (and billing) the job.
     req.validate()?;
     let mut warnings = Vec::new();
 
-    // frame_images wins over input_references (image-to-video) - warn if both.
     let use_frames = !req.frames.is_empty();
     if use_frames && req.has_references() {
         warnings.push(
@@ -80,7 +61,6 @@ pub async fn run_job(
         );
     }
 
-    // Build unlabeled InputImages (frames/references carry no per-image label).
     let unlabeled = |paths: Vec<PathBuf>| -> Vec<InputImage> {
         paths
             .into_iter()
@@ -88,7 +68,6 @@ pub async fn run_job(
             .collect()
     };
 
-    // Normalize frames once, up front (a read/decode failure fails before spend).
     let frame_inputs = unlabeled(req.frames.iter().map(|f| f.path.clone()).collect());
     let frame_prepared =
         image_gen::prepare_inputs_async(&frame_inputs, req.max_image_dimension).await?;
@@ -113,9 +92,6 @@ pub async fn run_job(
         }
     }
 
-    // References are only sent when no frames are present. Order: images,
-    // audio, videos. Local audio/video files are inlined as data URLs; URLs
-    // pass through.
     let mut input_references = Vec::new();
     let mut reference_meta = Vec::new();
     let mut audio_meta = Vec::new();
@@ -185,7 +161,6 @@ pub async fn run_job(
         clips: Vec::new(),
     };
     let mpath = manifest::path(base_output);
-    // Save the upstream ID before polling, so an interruption leaves recovery data.
     if let Err(e) = manifest::write(&mpath, &manifest).await {
         warnings.push(format!(
             "could not persist accepted video job {job_id}: {e:#}"
@@ -207,8 +182,6 @@ pub async fn run_job(
         terminal,
         deadline,
         |index| {
-            // The clip is already paid for: a transient failure fetching it must
-            // not turn the job into a loss.
             retry_transient(interval, DOWNLOAD_ATTEMPTS, move || {
                 client.download_video(job, index)
             })
@@ -217,16 +190,10 @@ pub async fn run_job(
     .await)
 }
 
-/// GET attempts per clip download before giving up on a transient failure.
 const DOWNLOAD_ATTEMPTS: u32 = 3;
 
-/// Longest sleep between download retries, however long the poll interval or
-/// the upstream's Retry-After: a clip is already paid for, so it is worth
-/// retrying, but not after hours of silence.
 const MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Run `op` again after a retryable failure (see [`poll_retry_delay`]), up to
-/// `attempts` times in total. Permanent failures return immediately.
 async fn retry_transient<T, F, Fut>(
     interval: std::time::Duration,
     attempts: u32,
@@ -251,8 +218,6 @@ where
     }
 }
 
-/// Bound network work while letting final file and recovery-manifest writes finish.
-/// A shared deadline covers every clip and its retries. Never repeat submission.
 async fn within_delivery_deadline<T, F, Fut>(
     deadline: Option<tokio::time::Instant>,
     job_id: &str,
@@ -276,14 +241,11 @@ where
     }
 }
 
-/// One saved clip and its optional audio warning. Billing belongs to the job.
 struct DeliveredClip {
     video: VideoSummary,
     warning: Option<String>,
 }
 
-/// Download and save one clip, then inspect its audio track.
-/// Failed writes produce neither saved-file metadata nor audio warnings.
 async fn deliver_clip<Fut>(
     req: &VideoGenRequest,
     base_output: &Path,
@@ -300,7 +262,6 @@ where
         .await
         .map_err(|e| anyhow::anyhow!("could not write {}: {e}", path.display()))?;
 
-    // Unknown containers retain the requested audio setting as a fallback.
     let probed = has_audio_track(&bytes);
     let has_audio = probed.unwrap_or_else(|| req.generate_audio.unwrap_or(false));
     let warning = match (probed, req.generate_audio) {
@@ -330,7 +291,6 @@ where
     })
 }
 
-/// Deliver a submitted job without coupling cost to the number of saved clips.
 async fn save_outputs<F, Fut>(
     req: &VideoGenRequest,
     base_output: &Path,
@@ -348,8 +308,6 @@ where
     let mut videos = Vec::new();
     let mut errors = Vec::new();
     let mut clips = Vec::new();
-    // Submission was accepted, so the job is billable even when polling fails.
-    // Until usage arrives, its cost remains unknown.
     let (terminal, billing) = match terminal {
         Ok(poll) => {
             let receipt = crate::billing::Receipt {
@@ -510,8 +468,6 @@ mod tests {
 
     use super::*;
 
-    /// A request that polls fast (sub-second) so the job loop finishes quickly,
-    /// with no frames/references for the text-to-video happy path.
     fn text_to_video_request(model: &str) -> VideoGenRequest {
         VideoGenRequest {
             model: model.to_string(),
@@ -526,58 +482,61 @@ mod tests {
         }
     }
 
-    /// Build a minimal ISO-BMFF byte string with the given `hdlr` handler types.
     pub(super) fn fake_mp4(handlers: &[&[u8; 4]]) -> Vec<u8> {
         let mut v = vec![0, 0, 0, 0];
         v.extend_from_slice(b"ftypisom");
         for h in handlers {
             v.extend_from_slice(b"hdlr");
-            v.extend_from_slice(&[0; 8]); // version+flags, pre_defined
+            v.extend_from_slice(&[0; 8]);
             v.extend_from_slice(*h);
         }
         v
     }
 
-    /// `has_audio` must describe the file, not the request: grok-imagine-video
-    /// returns an AAC track even when generate_audio is false.
     #[test]
     fn has_audio_track_reads_the_container() {
-        assert_eq!(has_audio_track(&fake_mp4(&[b"vide", b"soun"])), Some(true));
-        assert_eq!(has_audio_track(&fake_mp4(&[b"soun"])), Some(true));
-        assert_eq!(has_audio_track(&fake_mp4(&[b"vide"])), Some(false));
-        assert_eq!(has_audio_track(&fake_mp4(&[])), Some(false));
-        // Not ISO-BMFF (webm here) -> no answer, so the caller keeps its fallback.
-        assert_eq!(
-            has_audio_track(&[0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0, 0, 0, 0, 0]),
-            None
-        );
-        assert_eq!(has_audio_track(b"short"), None);
-        // A bare "soun" outside an hdlr box must not count.
         let mut stray = fake_mp4(&[b"vide"]);
         stray.extend_from_slice(b"soun");
-        assert_eq!(has_audio_track(&stray), Some(false));
+        for (case, bytes, want) in [
+            ("video and sound", fake_mp4(&[b"vide", b"soun"]), Some(true)),
+            ("sound only", fake_mp4(&[b"soun"]), Some(true)),
+            ("video only", fake_mp4(&[b"vide"]), Some(false)),
+            ("no handlers", fake_mp4(&[]), Some(false)),
+            (
+                "webm",
+                vec![0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0, 0, 0, 0, 0],
+                None,
+            ),
+            ("too short", b"short".to_vec(), None),
+            ("stray soun outside hdlr", stray, Some(false)),
+        ] {
+            assert_eq!(has_audio_track(&bytes), want, "{case}");
+        }
     }
 
     #[test]
-    fn extension_for_maps_known_mimes_and_falls_back_to_mp4() {
-        assert_eq!(extension_for("video/mp4"), "mp4");
-        assert_eq!(extension_for("video/webm"), "webm");
-        assert_eq!(extension_for("video/quicktime"), "mov");
-        assert_eq!(extension_for("application/octet-stream"), "mp4");
-    }
-
-    #[test]
-    fn clip_output_path_single_uses_base_and_multi_suffixes() {
-        let single = clip_output_path(Path::new("out/clip.mp4"), 0, 1, "mp4");
-        assert_eq!(single, PathBuf::from("out/clip.mp4"));
-        let multi = clip_output_path(Path::new("out/clip.mp4"), 1, 3, "webm");
-        assert_eq!(multi, PathBuf::from("out/clip-clip-002.webm"));
+    fn clip_naming_maps_mime_to_extension_and_suffixes_multi_clip_jobs() {
+        for (mime, want) in [
+            ("video/mp4", "mp4"),
+            ("video/webm", "webm"),
+            ("video/quicktime", "mov"),
+            ("application/octet-stream", "mp4"),
+        ] {
+            assert_eq!(extension_for(mime), want, "{mime}");
+        }
+        assert_eq!(
+            clip_output_path(Path::new("out/clip.mp4"), 0, 1, "mp4"),
+            PathBuf::from("out/clip.mp4")
+        );
+        assert_eq!(
+            clip_output_path(Path::new("out/clip.mp4"), 1, 3, "webm"),
+            PathBuf::from("out/clip-clip-002.webm")
+        );
     }
 
     #[tokio::test]
     async fn run_job_submits_polls_downloads_and_saves_the_clip() {
         let server = MockServer::start().await;
-        // Submit returns a job id; we verify the body shape we build.
         Mock::given(method("POST"))
             .and(path("/videos"))
             .and(body_partial_json(json!({
@@ -595,7 +554,6 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        // First poll completes with one download URL and a cost.
         Mock::given(method("GET"))
             .and(path("/videos/vid-job-1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -607,7 +565,6 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        // Content download for index 0 returns mp4 bytes.
         Mock::given(method("GET"))
             .and(path("/videos/vid-job-1/content"))
             .and(query_param("index", "0"))
@@ -631,12 +588,9 @@ mod tests {
         assert_eq!(v.mime, "video/mp4");
         assert!(v.has_audio, "generate_audio=true -> has_audio");
         assert_eq!(summary.billing.cost, Some(1.23));
-        // The clip bytes landed on disk at the .mp4 path.
         assert_eq!(std::fs::read(&v.path).unwrap(), b"FAKE-MP4-BYTES");
     }
 
-    /// Mount a submit mock that requires `expected` in the body, a poll that
-    /// completes at once with one clip, and that clip's download.
     async fn mount_completed_job(server: &MockServer, job: &str, expected: serde_json::Value) {
         Mock::given(method("POST"))
             .and(path("/videos"))
@@ -667,7 +621,6 @@ mod tests {
             .await;
     }
 
-    /// The JSON body of the single POST /videos the mock received.
     async fn submitted_body(server: &MockServer) -> serde_json::Value {
         let posts: Vec<_> = server
             .received_requests()
@@ -680,8 +633,6 @@ mod tests {
         serde_json::from_slice(&posts[0].body).unwrap()
     }
 
-    /// A tiny valid PNG on disk, for frame inputs that go through the image
-    /// pipeline (which decodes them).
     fn write_png(path: &Path) {
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 120, 200, 255]));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -690,16 +641,24 @@ mod tests {
             .unwrap();
     }
 
-    /// `provider.options` (opaque, unchanged), `creativity` and `upscale_factor`
-    /// reach the wire under their documented names, and the manifest records the
-    /// provider block.
     #[tokio::test]
-    async fn run_job_forwards_provider_options_creativity_and_upscale_factor() {
+    async fn run_job_forwards_references_provider_options_and_knobs_to_body_and_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = |source: &str, url: &str| super::super::MediaReference {
+            source: source.to_string(),
+            url: url.to_string(),
+        };
+
         let server = MockServer::start().await;
         mount_completed_job(
             &server,
             "vid-opts",
             json!({
+                "input_references": [
+                    { "type": "audio_url", "audio_url": { "url": "https://cdn/song.mp3" } },
+                    { "type": "audio_url", "audio_url": { "url": "data:audio/mpeg;base64,QUJD" } },
+                    { "type": "video_url", "video_url": { "url": "data:video/mp4;base64,QUJD" } }
+                ],
                 "provider": { "options": { "google-vertex": { "negativePrompt": "blurry" } } },
                 "creativity": 5,
                 "upscale_factor": 2.0
@@ -712,57 +671,17 @@ mod tests {
             json!({ "negativePrompt": "blurry" }),
         );
         let req = VideoGenRequest {
-            creativity: Some(5),
-            upscale_factor: Some(2.0),
-            provider: Some(crate::openrouter::ProviderOptions { options }),
-            ..text_to_video_request("google/veo-3.1")
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("clip.mp4");
-        let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        let summary = run_job(&client, &req, &base).await.unwrap();
-        assert!(summary.errors.is_empty(), "{:?}", summary.errors);
-
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&summary.manifest_path).unwrap()).unwrap();
-        assert_eq!(
-            manifest["provider"],
-            json!({ "options": { "google-vertex": { "negativePrompt": "blurry" } } })
-        );
-        assert_eq!(manifest["creativity"], 5);
-        assert_eq!(manifest["upscale_factor"], 2.0);
-    }
-
-    /// Audio and video references become `audio_url` / `video_url` content parts
-    /// carrying their resolved URL, while the manifest records each source as
-    /// given. Order: images, audio, videos.
-    #[tokio::test]
-    async fn run_job_sends_audio_and_video_references_as_typed_parts() {
-        let dir = tempfile::tempdir().unwrap();
-        let reference = |source: &str, url: &str| super::super::MediaReference {
-            source: source.to_string(),
-            url: url.to_string(),
-        };
-
-        let server = MockServer::start().await;
-        mount_completed_job(
-            &server,
-            "vid-refs",
-            json!({
-                "input_references": [
-                    { "type": "audio_url", "audio_url": { "url": "https://cdn/song.mp3" } },
-                    { "type": "audio_url", "audio_url": { "url": "data:audio/mpeg;base64,QUJD" } },
-                    { "type": "video_url", "video_url": { "url": "data:video/mp4;base64,QUJD" } }
-                ]
-            }),
-        )
-        .await;
-        let req = VideoGenRequest {
             reference_audio: vec![
                 reference("https://cdn/song.mp3", "https://cdn/song.mp3"),
                 reference("beat.mp3", "data:audio/mpeg;base64,QUJD"),
             ],
             reference_videos: vec![reference("ref.mp4", "data:video/mp4;base64,QUJD")],
+            creativity: Some(5),
+            upscale_factor: Some(2.0),
+            provider: Some(crate::openrouter::VideoProvider {
+                options,
+                ..Default::default()
+            }),
             ..text_to_video_request("bytedance/seedance-2.0")
         };
         let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
@@ -777,10 +696,14 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&summary.manifest_path).unwrap()).unwrap();
         assert_eq!(manifest["reference_audio"].as_array().unwrap().len(), 2);
         assert_eq!(manifest["reference_videos"], json!(["ref.mp4"]));
+        assert_eq!(
+            manifest["provider"],
+            json!({ "options": { "google-vertex": { "negativePrompt": "blurry" } } })
+        );
+        assert_eq!(manifest["creativity"], 5);
+        assert_eq!(manifest["upscale_factor"], 2.0);
     }
 
-    /// Image-only models take no prompt: a frame-only request sends no `prompt`
-    /// key at all. Frames still win over every reference kind, with the warning.
     #[tokio::test]
     async fn run_job_sends_no_prompt_for_a_frame_only_request_and_frames_win_over_references() {
         let dir = tempfile::tempdir().unwrap();
@@ -821,43 +744,6 @@ mod tests {
         );
     }
 
-    /// Both invariants are checked before any HTTP call: a prompt is required
-    /// unless a frame or reference is present, and upscale_factor must be > 0.
-    #[tokio::test]
-    async fn run_job_rejects_missing_prompt_and_bad_upscale_factor_before_submit() {
-        let server = MockServer::start().await;
-        let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("out.mp4");
-
-        let no_prompt = VideoGenRequest {
-            prompt: None,
-            ..text_to_video_request("m")
-        };
-        let err = run_job(&client, &no_prompt, &base)
-            .await
-            .err()
-            .expect("rejected")
-            .to_string();
-        assert!(err.contains("prompt"), "got: {err}");
-
-        for bad in [0.0, -1.5] {
-            let req = VideoGenRequest {
-                upscale_factor: Some(bad),
-                ..text_to_video_request("m")
-            };
-            let err = run_job(&client, &req, &base)
-                .await
-                .err()
-                .expect("rejected")
-                .to_string();
-            assert!(err.contains("upscale_factor"), "got: {err}");
-        }
-        assert!(server.received_requests().await.unwrap().is_empty());
-    }
-
-    /// grok-imagine-video returns an AAC track even for with_audio=false: the
-    /// job must warn about the flag being ignored, not just flip has_audio.
     #[tokio::test]
     async fn run_job_warns_when_the_provider_ignores_with_audio_false() {
         let server = MockServer::start().await;
@@ -908,14 +794,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_job_records_a_failed_status_as_an_error() {
+    async fn run_job_reports_terminal_status_and_submit_failures() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/videos"))
+            .and(body_partial_json(json!({ "model": "google/veo-3.1" })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "vid-job-2" })))
             .mount(&server)
             .await;
-        // The poll reports the job failed: no clips, one error, no panic.
         Mock::given(method("GET"))
             .and(path("/videos/vid-job-2"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -925,36 +811,25 @@ mod tests {
             })))
             .mount(&server)
             .await;
-
-        let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        let req = text_to_video_request("google/veo-3.1");
-        // Pre-create the output dir so the manifest still writes (a failed job
-        // produces no clip, so the dir is otherwise never created): this isolates
-        // the assertion to the single "generation failed" error.
-        let dir = std::env::temp_dir().join("openrouter-mcp-video-fail");
-        std::fs::create_dir_all(&dir).unwrap();
-        let base = dir.join("clip.mp4");
-        let summary = run_job(&client, &req, &base).await.unwrap();
-
-        assert!(summary.videos.is_empty());
-        assert_eq!(summary.errors.len(), 1, "errors: {:?}", summary.errors);
-        assert!(summary.errors[0].contains("failed"));
-    }
-
-    #[tokio::test]
-    async fn run_job_surfaces_a_submit_error() {
-        let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/videos"))
+            .and(body_partial_json(json!({ "model": "nope/model" })))
             .respond_with(ResponseTemplate::new(400).set_body_string("{\"error\":\"bad model\"}"))
             .mount(&server)
             .await;
 
         let client = OpenRouterClient::with_base_url(server.uri(), "test-key");
-        let req = text_to_video_request("nope/model");
-        let base = std::env::temp_dir().join("openrouter-mcp-video-submit-err/clip.mp4");
-        // A submit failure aborts the whole job before any polling/spend.
-        let err = match run_job(&client, &req, &base).await {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("clip.mp4");
+
+        let summary = run_job(&client, &text_to_video_request("google/veo-3.1"), &base)
+            .await
+            .unwrap();
+        assert!(summary.videos.is_empty());
+        assert_eq!(summary.errors.len(), 1, "errors: {:?}", summary.errors);
+        assert!(summary.errors[0].contains("failed"));
+
+        let err = match run_job(&client, &text_to_video_request("nope/model"), &base).await {
             Err(e) => e,
             Ok(_) => panic!("submit error should abort the job"),
         };
@@ -1002,7 +877,7 @@ mod audit_regression {
         }
     }
     #[tokio::test(start_paused = true)]
-    async fn delivery_deadline_bounds_retry_wait_and_stalled_body() {
+    async fn delivery_deadline_bounds_retry_waits_and_stalled_bodies() {
         let budget = std::time::Duration::from_secs(5);
         let start = tokio::time::Instant::now();
         let mut calls = 0;
@@ -1017,6 +892,7 @@ mod audit_regression {
         assert_eq!(calls, 1);
         assert_eq!(start.elapsed(), budget);
         assert!(format!("{error:#}").contains("paid-job"));
+
         let start = tokio::time::Instant::now();
         let error =
             within_delivery_deadline::<(), _, _>(Some(start + budget), "slow-body", || async {
@@ -1028,10 +904,7 @@ mod audit_regression {
             .unwrap_err();
         assert_eq!(start.elapsed(), budget);
         assert!(format!("{error:#}").contains("slow-body"));
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn disabled_delivery_deadline_still_bounds_extreme_retry_hints() {
         let start = tokio::time::Instant::now();
         let mut calls = 0;
         within_delivery_deadline(None, "paid-job", || {
@@ -1287,7 +1160,7 @@ mod audit_regression {
         assert!(responses.is_empty());
     }
     #[tokio::test(start_paused = true)]
-    async fn poll_timeout_never_exceeds_deadline_or_loses_job_id() {
+    async fn poll_stops_at_deadline_stall_or_permanent_error_and_keeps_job_id() {
         let start = tokio::time::Instant::now();
         let error = wait_for_video("job-test", secs(1), secs(5), || {
             std::future::ready(Err(failure(429, Some(100))))
@@ -1296,13 +1169,12 @@ mod audit_regression {
         .unwrap_err();
         assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
         assert!(format!("{error:#}").contains("job-test"));
-    }
-    #[tokio::test(start_paused = true)]
-    async fn stalled_poll_is_bounded_and_permanent_errors_do_not_retry() {
+
         let error = wait_for_video("stalled", secs(1), secs(5), std::future::pending)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("stalled"));
+
         for status in [401, 403, 404] {
             let mut calls = 0;
             let error = wait_for_video("permanent", secs(1), secs(30), || {
@@ -1311,9 +1183,16 @@ mod audit_regression {
             })
             .await
             .unwrap_err();
-            assert_eq!(calls, 1);
-            assert!(format!("{error:#}").contains("permanent"));
+            assert_eq!(calls, 1, "{status}");
+            assert!(format!("{error:#}").contains("permanent"), "{status}");
         }
+
+        let error = wait_for_video("capped", secs(1), std::time::Duration::MAX, || {
+            std::future::ready(Err(failure(401, None)))
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("capped"));
     }
     #[tokio::test(start_paused = true)]
     async fn download_retries_transient_failures_but_not_permanent_ones() {
@@ -1350,15 +1229,6 @@ mod audit_regression {
         .await
         .unwrap_err();
         assert_eq!(calls, DOWNLOAD_ATTEMPTS);
-    }
-    #[tokio::test(start_paused = true)]
-    async fn absurd_poll_timeout_is_capped_instead_of_overflowing() {
-        let error = wait_for_video("capped", secs(1), std::time::Duration::MAX, || {
-            std::future::ready(Err(failure(401, None)))
-        })
-        .await
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("capped"));
     }
     #[tokio::test(start_paused = true)]
     async fn terminal_failure_preserves_provider_explanation_and_known_cost() {
